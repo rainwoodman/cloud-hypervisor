@@ -20,21 +20,23 @@ use std::fmt;
 use std::fs;
 use std::fs::{File, OpenOptions};
 use std::io::{self, IsTerminal, Seek, SeekFrom, stdout};
+use std::mem::take;
 use std::num::Wrapping;
+use std::ops::Range;
+#[cfg(feature = "kvm")]
+use std::os::fd::BorrowedFd;
 use std::os::unix::fs::OpenOptionsExt;
-use std::os::unix::io::{AsRawFd, FromRawFd};
+use std::os::unix::io::{AsFd, AsRawFd, FromRawFd};
 #[cfg(not(target_arch = "riscv64"))]
 use std::path::Path;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 #[cfg(not(target_arch = "riscv64"))]
 use std::time::Instant;
-use std::{iter, path, result, sync};
+use std::{iter, path, process, result, sync};
 
 use acpi_tables::sdt::GenericAddress;
 use acpi_tables::{Aml, aml};
-#[cfg(not(target_arch = "riscv64"))]
-use anyhow::anyhow;
 #[cfg(target_arch = "x86_64")]
 use arch::layout::{APIC_START, IOAPIC_SIZE, IOAPIC_START};
 #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
@@ -65,7 +67,7 @@ use devices::iommu::iommufd::Error as IommufdIommuError;
 #[cfg(target_arch = "aarch64")]
 use devices::iommu::iommufd::Smmuv3Iommufd;
 #[cfg(feature = "ivshmem")]
-use devices::ivshmem::{IVSHMEM_DATA_BAR_IDX, IvshmemError, IvshmemOps};
+use devices::ivshmem::{IVSHMEM_DATA_BAR_IDX, IvshmemError};
 #[cfg(target_arch = "aarch64")]
 use devices::legacy::Pl011;
 #[cfg(any(target_arch = "x86_64", target_arch = "riscv64"))]
@@ -85,7 +87,7 @@ use devices::{AcpiNotificationFlags, acpi, interrupt_controller, legacy, pvpanic
 use event_monitor::event;
 use hypervisor::IoEventAddress;
 #[cfg(target_arch = "aarch64")]
-use hypervisor::arch::aarch64::regs::AARCH64_PMU_IRQ;
+use hypervisor::arch::aarch64::regs::{AARCH64_GIC_MAINT_IRQ, AARCH64_PMU_IRQ};
 #[cfg(feature = "kvm")]
 use iommufd_ioctls::IommuFd;
 #[cfg(all(target_arch = "aarch64", feature = "kvm"))]
@@ -97,8 +99,8 @@ use libc::{
 use log::{debug, error, info, warn};
 use net_util::MacAddr;
 use pci::{
-    DeviceRelocation, MmioRegion, PasidCap, PciBarConfiguration, PciBarRegionType, PciBdf,
-    PciDevice, PciExpressCapability, VfioDmaMapping, VfioPciDevice, VfioUserDmaMapping,
+    DeviceRelocation, PasidCap, PciBarConfiguration, PciBarRegionType, PciBdf, PciDevice,
+    PciExpressCapability, VfioBar, VfioDmaMapping, VfioPciDevice, VfioUserDmaMapping,
     VfioUserPciDevice, VfioUserPciDeviceError,
 };
 use rate_limiter::group;
@@ -112,29 +114,27 @@ use vfio_ioctls::VfioIommufd;
 use vfio_ioctls::{VfioContainer, VfioDevice, VfioDeviceFd, VfioOps};
 use virtio_devices::block::Error as VirtioBlockError;
 use virtio_devices::transport::{
-    VIRTIO_CONFIG_BAR_INDEX, VIRTIO_SHM_BAR_INDEX, VirtioPciDevice, VirtioPciDeviceActivator,
-    VirtioTransport,
+    VIRTIO_CONFIG_BAR_INDEX, VirtioPciDevice, VirtioPciDeviceActivator, VirtioTransport,
 };
-use virtio_devices::vhost_user::VhostUserConfig;
+use virtio_devices::vhost_user::{PostcopyHandler, VhostUserConfig};
 use virtio_devices::{
     AccessPlatformMapping, Block, Endpoint, IommuMapping, VdpaDmaMapping, VirtioMemMappingSource,
     balloon, mem, net, transport, vdpa, vhost_user, vsock,
 };
-use vm_allocator::page_size::get_page_size;
-use vm_allocator::{AddressAllocator, InterruptAllocError, SystemAllocator};
-use vm_device::dma_mapping::ExternalDmaMapping;
+use vm_allocator::page_size::{get_page_size, is_page_size_aligned};
+use vm_allocator::{
+    AddressAllocator, GuestMemoryNotification, GuestRegionError, InterruptAllocError,
+    SystemAllocator,
+};
+use vm_device::dma_mapping::{ExternalDmaMapping, ExternalDmaMappingError};
 use vm_device::interrupt::{
     InterruptIndex, InterruptManager, InterruptRemapping, LegacyIrqGroupConfig, MsiIrqGroupConfig,
 };
-use vm_device::{Bus, BusDevice, BusDeviceSync, Resource, UserspaceMapping};
-#[cfg(any(feature = "ivshmem", not(target_arch = "riscv64")))]
-use vm_memory::bitmap::AtomicBitmap;
-use vm_memory::guest_memory::FileOffset;
-use vm_memory::{
-    Address, GuestAddress, GuestMemoryRegion, GuestUsize, MmapRegion, VolatileMemory, mmap,
-};
+use vm_device::{Bus, BusDevice, BusDeviceSync, Resource};
 #[cfg(target_arch = "x86_64")]
-use vm_memory::{GuestAddressSpace, GuestMemoryBackend};
+use vm_memory::GuestMemoryBackend;
+use vm_memory::guest_memory::FileOffset;
+use vm_memory::{Address, GuestAddress, GuestMemoryRegion, GuestUsize, MmapRegion, mmap};
 use vm_migration::protocol::MemoryRangeTable;
 use vm_migration::{
     Migratable, MigratableError, Pausable, Snapshot, SnapshotData, Snapshottable, Transportable,
@@ -145,12 +145,15 @@ use vmm_sys_util::errno;
 use vmm_sys_util::eventfd::EventFd;
 
 use crate::console_devices::{ConsoleInfo, ConsoleTransport};
-use crate::cpu::{AcpiCpuHotplugController, CPU_MANAGER_ACPI_SIZE, CpuManager};
+use crate::cpu::{
+    ACPI_CPU_HOTPLUG_CONTROLLER_SNAPSHOT_ID, AcpiCpuHotplugController, CPU_MANAGER_ACPI_SIZE,
+    CpuManager,
+};
 use crate::device_tree::{DeviceNode, DeviceTree};
 use crate::interrupt::{LegacyUserspaceInterruptManager, MsiInterruptManager};
 use crate::locked_unix_listener::LockedUnixListener;
 use crate::memory_manager::{Error as MemoryManagerError, MEMORY_MANAGER_ACPI_SIZE, MemoryManager};
-use crate::pci_segment::PciSegment;
+use crate::pci_segment::{PciSegment, PciSegmentState};
 use crate::serial_manager::{Error as SerialManagerError, SerialManager};
 #[cfg(all(feature = "kvm", feature = "sev_snp", feature = "fw_cfg"))]
 use crate::sev::SevSnpSharedPageTracker;
@@ -158,12 +161,12 @@ use crate::util::flatten_error_chain_to_string;
 #[cfg(feature = "ivshmem")]
 use crate::vm_config::IvshmemConfig;
 use crate::vm_config::{
-    ConsoleOutputMode, DEFAULT_IOMMU_ADDRESS_WIDTH_BITS, DEFAULT_PCI_SEGMENT_APERTURE_WEIGHT,
+    ConsoleOutput, DEFAULT_IOMMU_ADDRESS_WIDTH_BITS, DEFAULT_PCI_SEGMENT_APERTURE_WEIGHT,
     DeviceConfig, DiskConfig, FsConfig, GenericVhostUserConfig, IommuType, NetConfig,
     PciDeviceCommonConfig, PmemConfig, UserDeviceConfig, VdpaConfig, VhostMode, VmConfig,
     VsockConfig,
 };
-use crate::{DEVICE_MANAGER_SNAPSHOT_ID, GuestRegionMmap, PciDeviceInfo, device_node};
+use crate::{DEVICE_MANAGER_SNAPSHOT_ID, GuestRegion, PciDeviceInfo, device_node};
 
 #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
 const MMIO_LEN: u64 = 0x1000;
@@ -277,8 +280,9 @@ pub enum DeviceManagerError {
     CreateVirtioVsock(#[source] io::Error),
 
     /// Cannot create tpm device
+    #[cfg(not(target_arch = "riscv64"))]
     #[error("Cannot create tmp device")]
-    CreateTpmDevice(#[source] anyhow::Error),
+    CreateTpmDevice(#[source] tpm::Error),
 
     /// Failed to convert Path to &str for the vDPA device.
     #[error("Failed to convert Path to &str for the vDPA device")]
@@ -326,11 +330,11 @@ pub enum DeviceManagerError {
 
     /// Cannot register ioevent.
     #[error("Cannot register ioevent")]
-    RegisterIoevent(#[source] anyhow::Error),
+    RegisterIoevent(#[source] hypervisor::HypervisorVmError),
 
     /// Cannot unregister ioevent.
     #[error("Cannot unregister ioevent")]
-    UnRegisterIoevent(#[source] anyhow::Error),
+    UnRegisterIoevent(#[source] hypervisor::HypervisorVmError),
 
     /// Cannot create virtio device
     #[error("Cannot create virtio device")]
@@ -359,6 +363,10 @@ pub enum DeviceManagerError {
     /// Cannot find a memory range for persistent memory
     #[error("Cannot find a memory range for persistent memory")]
     PmemRangeAllocation,
+
+    /// Cannot find a memory range for shared memory
+    #[error("Cannot find a memory range for shared memory")]
+    ShmemRangeAllocation,
 
     /// Cannot create iommufd
     #[cfg(feature = "kvm")]
@@ -395,6 +403,8 @@ pub enum DeviceManagerError {
     /// Failed to duplicate an externally-provided vfio cdev FD
     #[error("Failed to duplicate VFIO device FD")]
     VfioDupFd(#[source] io::Error),
+    #[error("Missing TAP file descriptor")]
+    MissingTapFd,
 
     /// Cannot create a VFIO PCI device
     #[error("Cannot create a VFIO PCI device")]
@@ -406,11 +416,11 @@ pub enum DeviceManagerError {
 
     /// Failed to DMA map guest RAM for a VFIO device.
     #[error("Failed to DMA map guest RAM at {1:#x} length {2:#x}")]
-    VfioDmaMap(#[source] vfio_ioctls::VfioError, u64, u64),
+    VfioDmaMap(#[source] ExternalDmaMappingError, u64, u64),
 
     /// Failed to create the passthrough device.
     #[error("Failed to create the passthrough device")]
-    CreatePassthroughDevice(#[source] anyhow::Error),
+    CreatePassthroughDevice(#[source] hypervisor::HypervisorVmError),
 
     /// Cannot add legacy device to Bus.
     #[error("Cannot add legacy device to Bus")]
@@ -431,6 +441,10 @@ pub enum DeviceManagerError {
     /// Error from a memory manager operation
     #[error("Error from a memory manager operation")]
     MemoryManager(#[source] MemoryManagerError),
+
+    /// Failed to register a guest region.
+    #[error("Failed to register a guest region")]
+    RegisterGuestRegion(#[source] GuestRegionError),
 
     /// Failed to create new interrupt source group.
     #[error("Failed to create new interrupt source group")]
@@ -492,17 +506,9 @@ pub enum DeviceManagerError {
     #[error("No disk path was specified when one was expected")]
     NoDiskPath,
 
-    /// Failed to update guest memory for virtio device.
-    #[error("Failed to update guest memory for virtio device")]
-    UpdateMemoryForVirtioDevice(#[source] virtio_devices::Error),
-
     /// Cannot create virtio-mem device
     #[error("Cannot create virtio-mem device")]
     CreateVirtioMem(#[source] io::Error),
-
-    /// Failed to update guest memory for VFIO PCI device.
-    #[error("Failed to update guest memory for VFIO PCI device")]
-    UpdateMemoryForVfioPciDevice(#[source] vfio_ioctls::VfioError),
 
     /// Trying to use a directory for pmem but no size specified
     #[error("Trying to use a directory for pmem but no size specified")]
@@ -577,7 +583,7 @@ pub enum DeviceManagerError {
     /// Failed to add a DMA mapping handler to the SEV-SNP shared-page tracker.
     #[cfg(all(feature = "kvm", feature = "sev_snp", feature = "fw_cfg"))]
     #[error("Failed to add DMA mapping handler to SEV-SNP shared-page tracker")]
-    AddDmaMappingHandlerSevSnp(#[source] anyhow::Error),
+    AddDmaMappingHandlerSevSnp(#[source] ExternalDmaMappingError),
 
     /// Failed to create vfio-user client
     #[error("Failed to create vfio-user client")]
@@ -593,11 +599,7 @@ pub enum DeviceManagerError {
 
     /// Failed to DMA map VFIO user device.
     #[error("Failed to DMA map VFIO user device")]
-    VfioUserDmaMap(#[source] VfioUserPciDeviceError),
-
-    /// Failed to update memory mappings for VFIO user device
-    #[error("Failed to update memory mappings for VFIO user device")]
-    UpdateMemoryForVfioUserPciDevice(#[source] VfioUserPciDeviceError),
+    VfioUserDmaMap(#[source] ExternalDmaMappingError),
 
     /// vfio-user cannot be hot-added while SEV-SNP shared-page tracking is active
     #[cfg(all(feature = "kvm", feature = "sev_snp", feature = "fw_cfg"))]
@@ -610,11 +612,11 @@ pub enum DeviceManagerError {
 
     /// Failed to DMA map virtio device.
     #[error("Failed to DMA map virtio device")]
-    VirtioDmaMap(#[source] io::Error),
+    VirtioDmaMap(#[source] ExternalDmaMappingError),
 
     /// Failed to DMA unmap virtio device.
     #[error("Failed to DMA unmap virtio device")]
-    VirtioDmaUnmap(#[source] io::Error),
+    VirtioDmaUnmap(#[source] ExternalDmaMappingError),
 
     /// Cannot hotplug device behind vIOMMU
     #[error("Cannot hotplug device behind vIOMMU")]
@@ -652,6 +654,10 @@ pub enum DeviceManagerError {
     /// Cannot create a RateLimiterGroup
     #[error("Cannot create a RateLimiterGroup")]
     RateLimiterGroupCreate(#[source] group::Error),
+
+    /// The MMIO aperture is too small for all PCI segments
+    #[error("No MMIO aperture left for PCI segment {0}")]
+    PciSegmentMmioAperture(u16),
 
     // Invalid console info
     #[error("Invalid console info")]
@@ -700,71 +706,14 @@ pub(crate) struct AddressManager {
     pci_mmio64_allocators: Box<[Arc<Mutex<AddressAllocator>>]>,
 }
 
-impl DeviceRelocation for AddressManager {
-    fn move_bar(
+impl AddressManager {
+    // Update the device_tree resources associated with the device
+    fn update_device_tree(
         &self,
+        pci_dev: &dyn PciDevice,
         bar_idx: usize,
-        old_base: u64,
         new_base: u64,
-        len: u64,
-        pci_dev: &mut dyn PciDevice,
-        region_type: PciBarRegionType,
     ) -> result::Result<(), io::Error> {
-        match region_type {
-            PciBarRegionType::IoRegion => {
-                let mut sys_allocator = self.allocator.lock().unwrap();
-                if sys_allocator
-                    .move_io_addresses(
-                        GuestAddress(old_base),
-                        GuestAddress(new_base),
-                        len as GuestUsize,
-                        None,
-                    )
-                    .is_none()
-                {
-                    return Err(io::Error::other(format!(
-                        "Cannot move IO BAR address range from {old_base:#x} to {new_base:#x}"
-                    )));
-                }
-
-                // Update PIO bus
-                self.io_bus
-                    .update_range(old_base, len, new_base, len)
-                    .map_err(io::Error::other)?;
-            }
-            PciBarRegionType::Memory32BitRegion | PciBarRegionType::Memory64BitRegion => {
-                let pci_mmio_allocators = if region_type == PciBarRegionType::Memory32BitRegion {
-                    &self.pci_mmio32_allocators
-                } else {
-                    &self.pci_mmio64_allocators
-                };
-                let mut pci_mmio_allocator = pci_mmio_allocators
-                    [usize::from(pci_dev.bdf().segment())]
-                .lock()
-                .unwrap();
-
-                if pci_mmio_allocator
-                    .move_range(
-                        GuestAddress(old_base),
-                        GuestAddress(new_base),
-                        len as GuestUsize,
-                        Some(len),
-                    )
-                    .is_none()
-                {
-                    return Err(io::Error::other(format!(
-                        "Cannot move MMIO BAR address range from {old_base:#x} to {new_base:#x}"
-                    )));
-                }
-
-                // Update MMIO bus
-                self.mmio_bus
-                    .update_range(old_base, len, new_base, len)
-                    .map_err(io::Error::other)?;
-            }
-        }
-
-        // Update the device_tree resources associated with the device
         if let Some(id) = pci_dev.id() {
             if let Some(node) = self.device_tree.lock().unwrap().get_mut(&id) {
                 let mut resource_updated = false;
@@ -790,68 +739,83 @@ impl DeviceRelocation for AddressManager {
             }
         }
 
+        Ok(())
+    }
+
+    fn update_io_range(
+        &self,
+        allocator: &mut SystemAllocator,
+        old_base: u64,
+        new_base: u64,
+        len: u64,
+    ) -> result::Result<(), io::Error> {
+        if allocator
+            .move_io_addresses(
+                GuestAddress(old_base),
+                GuestAddress(new_base),
+                len as GuestUsize,
+                Some(len.max(4)),
+            )
+            .is_none()
+        {
+            return Err(io::Error::other(format!(
+                "Cannot move IO BAR address range from {old_base:#x} to {new_base:#x}"
+            )));
+        }
+
+        self.io_bus
+            .update_range(old_base, len, new_base, len)
+            .map_err(io::Error::other)
+    }
+
+    fn update_mmio_range(
+        &self,
+        allocator: &mut AddressAllocator,
+        old_base: u64,
+        new_base: u64,
+        len: u64,
+    ) -> result::Result<(), io::Error> {
+        if allocator
+            .move_range(
+                GuestAddress(old_base),
+                GuestAddress(new_base),
+                len as GuestUsize,
+                Some(len),
+            )
+            .is_none()
+        {
+            return Err(io::Error::other(format!(
+                "Cannot move MMIO BAR address range from {old_base:#x} to {new_base:#x}"
+            )));
+        }
+
+        self.mmio_bus
+            .update_range(old_base, len, new_base, len)
+            .map_err(io::Error::other)
+    }
+
+    fn update_device(
+        &self,
+        pci_dev: &mut dyn PciDevice,
+        bar_idx: usize,
+        old_base: u64,
+        new_base: u64,
+    ) -> result::Result<(), io::Error> {
         let any_dev = pci_dev.as_any_mut();
-        if let Some(virtio_pci_dev) = any_dev.downcast_ref::<VirtioPciDevice>() {
-            if bar_idx == VIRTIO_CONFIG_BAR_INDEX {
-                for (event, addr) in virtio_pci_dev.ioeventfds(old_base) {
-                    let io_addr = IoEventAddress::Mmio(addr);
-                    self.vm.unregister_ioevent(event, &io_addr).map_err(|e| {
-                        io::Error::other(format!("failed to unregister ioevent: {e:?}"))
-                    })?;
-                }
-                for (event, addr) in virtio_pci_dev.ioeventfds(new_base) {
-                    let io_addr = IoEventAddress::Mmio(addr);
-                    self.vm
-                        .register_ioevent(event, &io_addr, None)
-                        .map_err(|e| {
-                            io::Error::other(format!("failed to register ioevent: {e:?}"))
-                        })?;
-                }
-            } else if bar_idx == VIRTIO_SHM_BAR_INDEX {
-                let virtio_dev = virtio_pci_dev.virtio_device();
-                let mut virtio_dev = virtio_dev.lock().unwrap();
-                if let Some(mut shm_regions) = virtio_dev.get_shm_regions() {
-                    // SAFETY: guaranteed by MmapRegion invariants
-                    unsafe {
-                        // Remove old mapping
-                        self.vm
-                            .remove_user_memory_region(
-                                shm_regions.mem_slot,
-                                old_base,
-                                shm_regions.mapping.len(),
-                                shm_regions.mapping.as_ptr(),
-                                false,
-                            )
-                            .map_err(|e| {
-                                io::Error::other(format!(
-                                    "failed to remove user memory region: {e:?}"
-                                ))
-                            })?;
-
-                        // Create new mapping by inserting new region to KVM.
-                        self.vm
-                            .create_user_memory_region(
-                                shm_regions.mem_slot,
-                                new_base,
-                                shm_regions.mapping.len(),
-                                shm_regions.mapping.as_ptr(),
-                                false,
-                                false,
-                                hypervisor::MemoryVisibility::Shared,
-                            )
-                            .map_err(|e| {
-                                io::Error::other(format!(
-                                    "failed to create user memory regions: {e:?}"
-                                ))
-                            })?;
-                    }
-
-                    // Update shared memory regions to reflect the new mapping.
-                    shm_regions.addr = GuestAddress(new_base);
-                    virtio_dev.set_shm_regions(shm_regions).map_err(|e| {
-                        io::Error::other(format!("failed to update shared memory regions: {e:?}"))
-                    })?;
-                }
+        if let Some(virtio_pci_dev) = any_dev.downcast_ref::<VirtioPciDevice>()
+            && bar_idx == VIRTIO_CONFIG_BAR_INDEX
+        {
+            for (event, addr) in virtio_pci_dev.ioeventfds(old_base) {
+                let io_addr = IoEventAddress::Mmio(addr);
+                self.vm.unregister_ioevent(event, &io_addr).map_err(|e| {
+                    io::Error::other(format!("failed to unregister ioevent: {e:?}"))
+                })?;
+            }
+            for (event, addr) in virtio_pci_dev.ioeventfds(new_base) {
+                let io_addr = IoEventAddress::Mmio(addr);
+                self.vm
+                    .register_ioevent(event, &io_addr, None)
+                    .map_err(|e| io::Error::other(format!("failed to register ioevent: {e:?}")))?;
             }
         }
 
@@ -859,10 +823,54 @@ impl DeviceRelocation for AddressManager {
     }
 }
 
+impl DeviceRelocation for AddressManager {
+    fn move_bar(
+        &self,
+        bar_idx: usize,
+        old_base: u64,
+        new_base: u64,
+        len: u64,
+        pci_dev: &mut dyn PciDevice,
+        region_type: PciBarRegionType,
+    ) -> result::Result<(), io::Error> {
+        // Keep the allocator locked until the BAR has fully moved, so a
+        // concurrent allocation (e.g. a hotplug) cannot get the old range
+        // while the device still uses it.
+        let mut sys_allocator;
+        let mut pci_mmio_allocator;
+
+        match region_type {
+            PciBarRegionType::IoRegion => {
+                sys_allocator = self.allocator.lock().unwrap();
+                self.update_io_range(&mut sys_allocator, old_base, new_base, len)?;
+            }
+            PciBarRegionType::Memory32BitRegion | PciBarRegionType::Memory64BitRegion => {
+                let pci_mmio_allocators = if region_type == PciBarRegionType::Memory32BitRegion {
+                    &self.pci_mmio32_allocators
+                } else {
+                    &self.pci_mmio64_allocators
+                };
+                pci_mmio_allocator = pci_mmio_allocators[usize::from(pci_dev.bdf().segment())]
+                    .lock()
+                    .unwrap();
+                self.update_mmio_range(&mut pci_mmio_allocator, old_base, new_base, len)?;
+            }
+        }
+
+        self.update_device(pci_dev, bar_idx, old_base, new_base)?;
+
+        self.update_device_tree(pci_dev, bar_idx, new_base)
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 struct DeviceManagerState {
     device_tree: DeviceTree,
     device_id_cnt: Wrapping<usize>,
+    #[serde(default)]
+    pci_segments: Vec<PciSegmentState>,
+    #[serde(default)]
+    selected_segment: usize,
 }
 
 #[derive(Debug)]
@@ -880,11 +888,43 @@ impl Clone for PtyPair {
     }
 }
 
+/// VFIO backend and DMA handler kept alive by VFIO devices and SMMUv3 entries.
+pub struct VfioContext {
+    ops: Arc<dyn VfioOps>,
+    dma_mapping: Arc<dyn ExternalDmaMapping>,
+}
+
+impl GuestMemoryNotification for VfioContext {
+    fn region_added(&self, region: &GuestRegion) {
+        let gpa = region.start_addr().raw_value();
+        if let Err(e) = self.dma_mapping.map(gpa, gpa, region.len()) {
+            error!("FATAL: VFIO: {}", flatten_error_chain_to_string(&e));
+            process::exit(1);
+        }
+    }
+
+    fn region_removed(&self, region: &GuestRegion) {
+        if let Err(e) = self
+            .dma_mapping
+            .unmap(region.start_addr().raw_value(), region.len())
+        {
+            error!("FATAL: VFIO: {}", flatten_error_chain_to_string(&e));
+            process::exit(1);
+        }
+    }
+}
+
 #[derive(Clone)]
 pub enum PciDeviceHandle {
-    Vfio(Arc<Mutex<VfioPciDevice>>),
+    Vfio {
+        device: Arc<Mutex<VfioPciDevice>>,
+        vfio_context: Arc<VfioContext>,
+    },
     Virtio(Arc<Mutex<VirtioPciDevice>>),
-    VfioUser(Arc<Mutex<VfioUserPciDevice>>),
+    VfioUser {
+        device: Arc<Mutex<VfioUserPciDevice>>,
+        dma_mapping: Arc<dyn ExternalDmaMapping>,
+    },
 }
 
 #[derive(Clone)]
@@ -936,7 +976,12 @@ impl AccessPlatform for SevSnpPageAccessProxy {
         Ok(base)
     }
 
-    fn translate_gva(&self, base: u64, size: u64) -> result::Result<u64, io::Error> {
+    fn translate_gva(
+        &self,
+        base: u64,
+        size: u64,
+        _access_type: vm_virtio::AccessType,
+    ) -> result::Result<u64, io::Error> {
         self.vm
             .gain_page_access(base, size as u32)
             .map_err(io::Error::other)?;
@@ -979,10 +1024,6 @@ pub struct DeviceManager {
     #[cfg(not(target_arch = "riscv64"))]
     vmgenid_device: Option<Arc<Mutex<devices::VmGenIdDevice>>>,
 
-    // VM Generation ID memory slot, removed in Drop
-    #[cfg(not(target_arch = "riscv64"))]
-    vmgenid_mapping: Option<UserspaceMapping>,
-
     // VM configuration
     config: Arc<Mutex<VmConfig>>,
 
@@ -1024,14 +1065,7 @@ pub struct DeviceManager {
     // Passthrough device handle
     passthrough_device: Option<VfioDeviceFd>,
 
-    // VFIO operation instance
-    // Only one can be created, therefore it is stored as part of the
-    // DeviceManager to be reused.
-    vfio_ops: Option<Arc<dyn VfioOps>>,
-
-    // Number of active VFIO devices sharing `vfio_ops`.
-    #[cfg(all(feature = "kvm", feature = "sev_snp", feature = "fw_cfg"))]
-    shared_vfio_devices: usize,
+    vfio_context: Weak<VfioContext>,
 
     // Paravirtualized IOMMU
     iommu_device: Option<Arc<Mutex<virtio_devices::Iommu>>>,
@@ -1046,7 +1080,7 @@ pub struct DeviceManager {
     // Emulated SMMUv3s, keyed by the physical SMMUv3 they sit on top of, as
     // one is created per physical SMMUv3.
     #[cfg(target_arch = "aarch64")]
-    smmuv3s: BTreeMap<String, Smmuv3Iommufd>,
+    smmuv3s: BTreeMap<String, (Smmuv3Iommufd, Arc<VfioContext>)>,
 
     // Tree of devices, representing the dependencies between devices.
     // Useful for introspection, snapshot and restore.
@@ -1114,7 +1148,7 @@ pub struct DeviceManager {
 
     rate_limit_groups: HashMap<String, Arc<RateLimiterGroup>>,
 
-    mmio_regions: Arc<Mutex<Vec<MmioRegion>>>,
+    mmio_regions: Arc<Mutex<Vec<VfioBar>>>,
 
     // Track shared pages for SEV-SNP VFIO
     #[cfg(all(feature = "kvm", feature = "sev_snp", feature = "fw_cfg"))]
@@ -1128,18 +1162,30 @@ pub struct DeviceManager {
     ivshmem_device: Option<Arc<Mutex<devices::IvshmemDevice>>>,
 }
 
-// Claims the part of [base, end) that falls inside the allocator.
-fn claim_reserved(
+/// Reserve the given ranges, sorted by start, in a 64-bit PCI segment
+/// allocator.
+fn reserve_ranges(
     allocator: &mut AddressAllocator,
-    base: u64,
-    end: u64,
+    reserved: &[Range<u64>],
 ) -> DeviceManagerResult<()> {
-    let start = base.max(allocator.base().0);
-    let last = (end - 1).min(allocator.end().0);
-    if start <= last {
+    let (mut start, end) = (allocator.base().0, allocator.end().0);
+    for reserved_range in reserved {
+        if reserved_range.end <= start || reserved_range.start > end {
+            continue;
+        }
+        let reserved_start = reserved_range.start.max(start);
+        let reserved_end = (reserved_range.end - 1).min(end);
         allocator
-            .allocate(Some(GuestAddress(start)), last - start + 1, None)
+            .allocate(
+                Some(GuestAddress(reserved_start)),
+                reserved_end - reserved_start + 1,
+                None,
+            )
             .ok_or(DeviceManagerError::AllocateMmioAddress)?;
+        if reserved_range.end > end {
+            return Ok(());
+        }
+        start = reserved_range.end;
     }
     Ok(())
 }
@@ -1152,7 +1198,7 @@ fn create_mmio_allocators(
     num_pci_segments: u16,
     weights: &[u32],
     alignment: u64,
-) -> Box<[Arc<Mutex<AddressAllocator>>]> {
+) -> DeviceManagerResult<Box<[Arc<Mutex<AddressAllocator>>]>> {
     let total_weight: u32 = weights.iter().sum();
 
     // Start each PCI segment mmio range on an aligned boundary
@@ -1172,14 +1218,15 @@ fn create_mmio_allocators(
         } else {
             pci_segment_mmio_size * weight
         };
-        let allocator = Arc::new(Mutex::new(
-            AddressAllocator::new(GuestAddress(mmio_start), mmio_size).unwrap(),
-        ));
+        let allocator = AddressAllocator::new(GuestAddress(mmio_start), mmio_size).ok_or(
+            DeviceManagerError::PciSegmentMmioAperture(segment_id as u16),
+        )?;
+        let allocator = Arc::new(Mutex::new(allocator));
         mmio_allocators.push(allocator);
         i += weight;
     }
 
-    mmio_allocators.into_boxed_slice()
+    Ok(mmio_allocators.into_boxed_slice())
 }
 
 fn use_64bit_bar_for_virtio_device(
@@ -1213,8 +1260,11 @@ impl DeviceManager {
     ) -> DeviceManagerResult<Arc<Mutex<Self>>> {
         trace_scoped!("DeviceManager::new");
 
-        let (device_tree, device_id_cnt) = if let Some(snapshot) = snapshot.as_ref() {
-            let state: DeviceManagerState = snapshot.to_state().unwrap();
+        let state: Option<DeviceManagerState> = snapshot
+            .map(Snapshot::to_state)
+            .transpose()
+            .map_err(DeviceManagerError::RestoreGetState)?;
+        let (device_tree, device_id_cnt) = if let Some(state) = &state {
             (
                 Arc::new(Mutex::new(state.device_tree.clone())),
                 state.device_id_cnt,
@@ -1232,11 +1282,9 @@ impl DeviceManager {
 
         let mut mmio32_aperture_weights: Vec<u32> =
             iter::repeat_n(DEFAULT_PCI_SEGMENT_APERTURE_WEIGHT, num_pci_segments.into()).collect();
-        if let Some(pci_segments) = &config.lock().unwrap().pci_segments {
-            for pci_segment in pci_segments.iter() {
-                mmio32_aperture_weights[pci_segment.pci_segment as usize] =
-                    pci_segment.mmio32_aperture_weight;
-            }
+        for pci_segment in config.lock().unwrap().pci_segments.iter() {
+            mmio32_aperture_weights[pci_segment.pci_segment as usize] =
+                pci_segment.mmio32_aperture_weight;
         }
 
         let start_of_mmio32_area = layout::MEM_32BIT_DEVICES_START.0;
@@ -1248,32 +1296,31 @@ impl DeviceManager {
             num_pci_segments,
             &mmio32_aperture_weights,
             4 << 10,
-        );
+        )?;
 
         let mut mmio64_aperture_weights: Vec<u32> =
             iter::repeat_n(DEFAULT_PCI_SEGMENT_APERTURE_WEIGHT, num_pci_segments.into()).collect();
-        if let Some(pci_segments) = &config.lock().unwrap().pci_segments {
-            for pci_segment in pci_segments.iter() {
-                mmio64_aperture_weights[pci_segment.pci_segment as usize] =
-                    pci_segment.mmio64_aperture_weight;
-            }
+        for pci_segment in config.lock().unwrap().pci_segments.iter() {
+            mmio64_aperture_weights[pci_segment.pci_segment as usize] =
+                pci_segment.mmio64_aperture_weight;
         }
 
-        let start_of_mmio64_area = memory_manager.lock().unwrap().start_of_device_area().0;
-        let end_of_mmio64_area = memory_manager.lock().unwrap().end_of_device_area().0;
+        let (start_of_mmio64_area, end_of_mmio64_area) = {
+            let mm = memory_manager.lock().unwrap();
+            (mm.start_of_device_area().0, mm.end_of_device_area().0)
+        };
         let pci_mmio64_allocators = create_mmio_allocators(
             start_of_mmio64_area,
             end_of_mmio64_area,
             num_pci_segments,
             &mmio64_aperture_weights,
             4 << 30,
-        );
+        )?;
 
         // Keep BARs off reserved ranges.
-        for (base, end) in memory_manager.lock().unwrap().reserved_regions() {
-            for allocator in pci_mmio64_allocators.iter() {
-                claim_reserved(&mut allocator.lock().unwrap(), base, end)?;
-            }
+        let reserved_ranges = memory_manager.lock().unwrap().reserved_ranges();
+        for allocator in pci_mmio64_allocators.iter() {
+            reserve_ranges(&mut allocator.lock().unwrap(), &reserved_ranges)?;
         }
 
         let address_manager = Arc::new(AddressManager {
@@ -1314,7 +1361,15 @@ impl DeviceManager {
             &address_manager,
             Arc::clone(&address_manager.pci_mmio32_allocators[0]),
             Arc::clone(&address_manager.pci_mmio64_allocators[0]),
+            &reserved_ranges,
             &pci_irq_slots,
+            #[cfg(target_arch = "x86_64")]
+            state_from_id(snapshot, pci::PCI_CONFIG_IO_SNAPSHOT_ID)
+                .map_err(DeviceManagerError::RestoreGetState)?,
+            state
+                .as_ref()
+                .and_then(|state| state.pci_segments.first())
+                .cloned(),
         )?];
 
         for i in 1..num_pci_segments as usize {
@@ -1324,13 +1379,26 @@ impl DeviceManager {
                 &address_manager,
                 Arc::clone(&address_manager.pci_mmio32_allocators[i]),
                 Arc::clone(&address_manager.pci_mmio64_allocators[i]),
+                &reserved_ranges,
                 &pci_irq_slots,
+                state
+                    .as_ref()
+                    .and_then(|state| state.pci_segments.get(i))
+                    .cloned(),
             )?);
         }
 
-        let acpi_cpu_hotplug_controller =
-            AcpiCpuHotplugController::new(&cpu_manager.lock().unwrap());
+        let acpi_cpu_hotplug_controller = AcpiCpuHotplugController::new(
+            &cpu_manager.lock().unwrap(),
+            state_from_id(snapshot, ACPI_CPU_HOTPLUG_CONTROLLER_SNAPSHOT_ID)
+                .map_err(DeviceManagerError::RestoreGetState)?,
+        );
         let acpi_cpu_hotplug_controller = Arc::new(Mutex::new(acpi_cpu_hotplug_controller));
+        let id = ACPI_CPU_HOTPLUG_CONTROLLER_SNAPSHOT_ID.to_string();
+        device_tree
+            .lock()
+            .unwrap()
+            .insert(id.clone(), device_node!(id, acpi_cpu_hotplug_controller));
 
         if dynamic {
             let acpi_address = address_manager
@@ -1353,28 +1421,19 @@ impl DeviceManager {
         }
 
         let mut rate_limit_groups = HashMap::<String, Arc<RateLimiterGroup>>::new();
-        if let Some(rate_limit_groups_cfg) = config.lock().unwrap().rate_limit_groups.as_ref() {
-            for rate_limit_group_cfg in rate_limit_groups_cfg {
-                let rate_limit_cfg = rate_limit_group_cfg.rate_limiter_config;
-                let bw = rate_limit_cfg.bandwidth.unwrap_or_default();
-                let ops = rate_limit_cfg.ops.unwrap_or_default();
-                let mut rate_limit_group = RateLimiterGroup::new(
-                    &rate_limit_group_cfg.id,
-                    bw.size,
-                    bw.one_time_burst.unwrap_or(0),
-                    bw.refill_time,
-                    ops.size,
-                    ops.one_time_burst.unwrap_or(0),
-                    ops.refill_time,
-                )
-                .map_err(DeviceManagerError::RateLimiterGroupCreate)?;
+        for rate_limit_group_cfg in config.lock().unwrap().rate_limit_groups.iter() {
+            let rate_limit_cfg = rate_limit_group_cfg.rate_limiter_config;
+            let mut rate_limit_group = RateLimiterGroup::new(
+                &rate_limit_group_cfg.id,
+                rate_limit_cfg.bandwidth.and_then(|b| b.token_bucket()),
+                rate_limit_cfg.ops.and_then(|o| o.token_bucket()),
+            )
+            .map_err(DeviceManagerError::RateLimiterGroupCreate)?;
 
-                let exit_evt = exit_evt.try_clone().map_err(DeviceManagerError::EventFd)?;
+            let exit_evt = exit_evt.try_clone().map_err(DeviceManagerError::EventFd)?;
 
-                rate_limit_group.start_thread(exit_evt).unwrap();
-                rate_limit_groups
-                    .insert(rate_limit_group_cfg.id.clone(), Arc::new(rate_limit_group));
-            }
+            rate_limit_group.start_thread(exit_evt).unwrap();
+            rate_limit_groups.insert(rate_limit_group_cfg.id.clone(), Arc::new(rate_limit_group));
         }
 
         #[cfg(all(feature = "kvm", feature = "sev_snp", feature = "fw_cfg"))]
@@ -1396,8 +1455,6 @@ impl DeviceManager {
             acpi_tad_device: None,
             #[cfg(not(target_arch = "riscv64"))]
             vmgenid_device: None,
-            #[cfg(not(target_arch = "riscv64"))]
-            vmgenid_mapping: None,
             config,
             memory_manager,
             cpu_manager,
@@ -1408,9 +1465,7 @@ impl DeviceManager {
             msi_interrupt_manager,
             legacy_interrupt_manager: None,
             passthrough_device: None,
-            vfio_ops: None,
-            #[cfg(all(feature = "kvm", feature = "sev_snp", feature = "fw_cfg"))]
-            shared_vfio_devices: 0,
+            vfio_context: Weak::new(),
             iommu_device: None,
             iommu_mapping: None,
             iommu_attached_devices: None,
@@ -1431,7 +1486,7 @@ impl DeviceManager {
                 .try_clone()
                 .map_err(DeviceManagerError::EventFd)?,
             acpi_address,
-            selected_segment: 0,
+            selected_segment: state.as_ref().map_or(0, |state| state.selected_segment),
             serial_manager: None,
             original_termios_opt: Arc::new(Mutex::new(None)),
             virtio_mem_devices: Vec::new(),
@@ -1469,6 +1524,15 @@ impl DeviceManager {
             .map_err(DeviceManagerError::BusError)?;
 
         Ok(device_manager)
+    }
+
+    fn postcopy_handler(&self) -> Option<Arc<dyn PostcopyHandler>> {
+        let memory_manager = self.memory_manager.lock().unwrap();
+        if !memory_manager.restoring() {
+            return None;
+        }
+        let uffd_registry = memory_manager.uffd_registry()?;
+        Some(uffd_registry as Arc<dyn PostcopyHandler>)
     }
 
     pub fn console_resize_pipe(&self) -> Option<Arc<File>> {
@@ -1524,6 +1588,7 @@ impl DeviceManager {
             self.reset_evt
                 .try_clone()
                 .map_err(DeviceManagerError::EventFd)?,
+            snapshot,
         )?;
 
         #[cfg(target_arch = "aarch64")]
@@ -1538,6 +1603,7 @@ impl DeviceManager {
                 self.guest_exit_evt
                     .try_clone()
                     .map_err(DeviceManagerError::EventFd)?,
+                snapshot,
             )?;
         }
 
@@ -1584,14 +1650,40 @@ impl DeviceManager {
             }
         }
 
+        for segment in &mut self.pci_segments {
+            let pci_bus = segment.pci_bus.lock().unwrap();
+            for slot in &mut segment.slots {
+                slot.ejectable = pci_bus.is_device_removable(slot.device_id).unwrap_or(true);
+            }
+        }
+
+        if let Some((_, devices)) = &self.iommu_attached_devices {
+            for &bdf in devices {
+                if !self.is_iommu_device_removable(bdf) {
+                    self.pci_segments[bdf.segment() as usize].slots[bdf.device() as usize]
+                        .ejectable = false;
+                }
+            }
+        }
+
         Ok(())
     }
 
     #[cfg(feature = "fw_cfg")]
-    pub fn create_fw_cfg_device(&mut self) -> Result<(), DeviceManagerError> {
+    pub fn create_fw_cfg_device(
+        &mut self,
+        snapshot: Option<&Snapshot>,
+    ) -> Result<(), DeviceManagerError> {
         let fw_cfg = Arc::new(Mutex::new(legacy::FwCfg::new(
             self.memory_manager.lock().as_ref().unwrap().guest_memory(),
+            state_from_id(snapshot, legacy::fw_cfg::FW_CFG_SNAPSHOT_ID)
+                .map_err(DeviceManagerError::RestoreGetState)?,
         )));
+        let id = legacy::fw_cfg::FW_CFG_SNAPSHOT_ID.to_string();
+        self.device_tree
+            .lock()
+            .unwrap()
+            .insert(id.clone(), device_node!(id, fw_cfg));
 
         self.fw_cfg = Some(Arc::clone(&fw_cfg));
 
@@ -1641,15 +1733,20 @@ impl DeviceManager {
         DeviceManagerState {
             device_tree: self.device_tree.lock().unwrap().clone(),
             device_id_cnt: self.device_id_cnt,
+            pci_segments: self.pci_segments.iter().map(PciSegment::state).collect(),
+            selected_segment: self.selected_segment,
         }
     }
 
     /// Guest address of the vITS GITS_TRANSLATER register.
     #[cfg(all(target_arch = "aarch64", feature = "kvm"))]
     fn vits_doorbell(&self) -> u64 {
-        let vcpus = self.config.lock().unwrap().cpus.boot_vcpus;
-        gic::Gic::create_default_config(vcpus.into())
-            .expect("the GIC was created with this vCPU count")
+        self.interrupt_controller
+            .as_ref()
+            .expect("the GIC was created before PCI devices")
+            .lock()
+            .unwrap()
+            .config()
             .msi_addr
             + 0x1_0040
     }
@@ -1657,9 +1754,13 @@ impl DeviceManager {
     fn get_msi_iova_space(&mut self) -> (u64, u64) {
         #[cfg(target_arch = "aarch64")]
         {
-            let vcpus = self.config.lock().unwrap().cpus.boot_vcpus;
-            let vgic_config = gic::Gic::create_default_config(vcpus.into())
-                .expect("the GIC was created with this vCPU count");
+            let vgic_config = self
+                .interrupt_controller
+                .as_ref()
+                .expect("the GIC was created before PCI devices")
+                .lock()
+                .unwrap()
+                .config();
             (
                 vgic_config.msi_addr,
                 vgic_config.msi_addr + vgic_config.msi_size - 1,
@@ -1685,7 +1786,6 @@ impl DeviceManager {
         &self.id_to_dev_info
     }
 
-    #[allow(unused_variables)]
     fn add_pci_devices(&mut self, snapshot: Option<&Snapshot>) -> DeviceManagerResult<()> {
         let iommu_id = String::from(IOMMU_DEVICE_NAME);
 
@@ -1707,9 +1807,9 @@ impl DeviceManager {
                 self.memory_manager
                     .lock()
                     .unwrap()
-                    .reserved_regions()
+                    .reserved_ranges()
                     .into_iter()
-                    .map(|(base, end)| (base, end - 1))
+                    .map(|range| (range.start, range.end - 1))
                     .collect(),
                 iommu_address_width_bits,
                 self.force_access_platform,
@@ -1774,10 +1874,8 @@ impl DeviceManager {
             iommu_attached_devices.append(&mut vfio_user_iommu_device_ids);
 
             // Add all devices from forced iommu segments
-            if let Some(platform_config) = self.config.lock().unwrap().platform.as_ref()
-                && let Some(iommu_segments) = platform_config.iommu_segments.as_ref()
-            {
-                for segment in iommu_segments {
+            if let Some(platform_config) = self.config.lock().unwrap().platform.as_ref() {
+                for segment in &platform_config.iommu_segments {
                     for device in 0..32 {
                         let bdf = PciBdf::new(*segment, 0, device, 0);
                         if !iommu_attached_devices.contains(&bdf) {
@@ -1821,12 +1919,24 @@ impl DeviceManager {
         &mut self,
         snapshot: Option<&Snapshot>,
     ) -> DeviceManagerResult<Arc<Mutex<dyn InterruptController>>> {
+        let id = String::from(gic::GIC_SNAPSHOT_ID);
+        let vgic_state =
+            state_from_id(snapshot, id.as_str()).map_err(DeviceManagerError::RestoreGetState)?;
+
+        let maintenance_irq = self
+            .cpu_manager
+            .lock()
+            .unwrap()
+            .nested()
+            .then_some(AARCH64_GIC_MAINT_IRQ);
         let interrupt_controller: Arc<Mutex<gic::Gic>> = Arc::new(Mutex::new(
             gic::Gic::new(
                 self.config.lock().unwrap().cpus.boot_vcpus,
                 Arc::clone(&self.msi_interrupt_manager)
                     as Arc<dyn InterruptManager<GroupConfig = MsiIrqGroupConfig>>,
                 Arc::clone(&self.address_manager.vm),
+                maintenance_irq,
+                vgic_state.as_ref(),
             )
             .map_err(DeviceManagerError::CreateInterruptController)?,
         ));
@@ -1834,8 +1944,7 @@ impl DeviceManager {
         self.interrupt_controller = Some(Arc::clone(&interrupt_controller));
 
         // Restore the vGic if this is in the process of restoration
-        let id = String::from(gic::GIC_SNAPSHOT_ID);
-        if let Some(vgic_snapshot) = snapshot_from_id(snapshot, &id) {
+        if vgic_state.is_some() {
             // PMU support is optional. Nothing should be impacted if the PMU initialization failed.
             if self
                 .cpu_manager
@@ -1847,9 +1956,6 @@ impl DeviceManager {
                 info!("Failed to initialize PMU");
             }
 
-            let vgic_state = vgic_snapshot
-                .to_state()
-                .map_err(DeviceManagerError::RestoreGetState)?;
             interrupt_controller
                 .lock()
                 .unwrap()
@@ -1984,44 +2090,28 @@ impl DeviceManager {
             .allocate_platform_mmio_addresses(restored, region_size, Some(region_size))
             .ok_or(DeviceManagerError::AllocateMmioAddress)?;
 
-        let region: Arc<MmapRegion<AtomicBitmap>> = Arc::new(
-            MemoryManager::create_ram_region_raw(
-                &None,
-                0,
-                region_size as usize,
-                false,
-                false,
-                false,
-                None,
-                None,
-                None,
-                false,
-            )
-            .map_err(DeviceManagerError::MemoryManager)?,
-        );
-
-        // SAFETY: the region outlives the mapping, which Drop removes.
-        let mem_slot = unsafe {
-            self.memory_manager
-                .lock()
-                .unwrap()
-                .create_userspace_mapping(
-                    address.0,
-                    region.len(),
-                    region.as_ptr(),
-                    false,
-                    false,
-                    false,
-                    hypervisor::MemoryVisibility::Shared,
-                )
-                .map_err(DeviceManagerError::MemoryManager)?
-        };
-        self.vmgenid_mapping = Some(UserspaceMapping {
-            mem_slot,
-            addr: address,
-            mapping: Arc::clone(&region),
-            mergeable: false,
-        });
+        let region = MemoryManager::create_ram_region(
+            &None,
+            0,
+            address,
+            region_size as usize,
+            false,
+            false,
+            false,
+            None,
+            None,
+            None,
+            false,
+            Arc::clone(&self.address_manager.vm),
+            Arc::clone(self.memory_manager.lock().unwrap().memory_slot_allocator()),
+            false,
+            false,
+            hypervisor::MemoryVisibility::Shared,
+        )
+        .map_err(DeviceManagerError::MemoryManager)?;
+        region
+            .register()
+            .map_err(DeviceManagerError::RegisterGuestRegion)?;
 
         let device = Arc::new(Mutex::new(
             devices::VmGenIdDevice::new(address, region).map_err(DeviceManagerError::VmGenId)?,
@@ -2042,6 +2132,7 @@ impl DeviceManager {
         interrupt_manager: &dyn InterruptManager<GroupConfig = LegacyIrqGroupConfig>,
         reset_evt: EventFd,
         guest_exit_evt: EventFd,
+        snapshot: Option<&Snapshot>,
     ) -> DeviceManagerResult<Option<Arc<Mutex<devices::AcpiGedDevice>>>> {
         let vcpus_kill_signalled =
             Arc::clone(self.cpu_manager.lock().unwrap().vcpus_kill_signalled());
@@ -2105,7 +2196,14 @@ impl DeviceManager {
             interrupt_group,
             ged_irq,
             ged_address,
+            state_from_id(snapshot, acpi::ACPI_GED_SNAPSHOT_ID)
+                .map_err(DeviceManagerError::RestoreGetState)?,
         )));
+        let id = acpi::ACPI_GED_SNAPSHOT_ID.to_string();
+        self.device_tree
+            .lock()
+            .unwrap()
+            .insert(id.clone(), device_node!(id, ged_device));
         self.address_manager
             .mmio_bus
             .insert(
@@ -2117,7 +2215,15 @@ impl DeviceManager {
         self.bus_devices
             .push(Arc::clone(&ged_device) as Arc<dyn BusDeviceSync>);
 
-        let pm_timer_device = Arc::new(Mutex::new(devices::AcpiPmTimerDevice::new()));
+        let pm_timer_device = Arc::new(Mutex::new(devices::AcpiPmTimerDevice::new(
+            state_from_id(snapshot, acpi::ACPI_PM_TIMER_SNAPSHOT_ID)
+                .map_err(DeviceManagerError::RestoreGetState)?,
+        )));
+        let id = acpi::ACPI_PM_TIMER_SNAPSHOT_ID.to_string();
+        self.device_tree
+            .lock()
+            .unwrap()
+            .insert(id.clone(), device_node!(id, pm_timer_device));
 
         self.bus_devices
             .push(Arc::clone(&pm_timer_device) as Arc<dyn BusDeviceSync>);
@@ -2146,7 +2252,11 @@ impl DeviceManager {
     }
 
     #[cfg(target_arch = "x86_64")]
-    fn add_legacy_devices(&mut self, reset_evt: EventFd) -> DeviceManagerResult<()> {
+    fn add_legacy_devices(
+        &mut self,
+        reset_evt: EventFd,
+        snapshot: Option<&Snapshot>,
+    ) -> DeviceManagerResult<()> {
         let vcpus_kill_signalled =
             Arc::clone(self.cpu_manager.lock().unwrap().vcpus_kill_signalled());
         // Add a shutdown device (i8042)
@@ -2165,13 +2275,13 @@ impl DeviceManager {
         {
             // Add a CMOS emulated device
             let memory_manager = self.memory_manager.lock().unwrap();
-            let mem_size = memory_manager.guest_memory().memory().last_addr().0 + 1;
+            let mem_size = memory_manager.boot_guest_memory().last_addr().0 + 1;
             // CMOS holds RAM above 4 GiB as a single size, so end it at the
-            // first reserved region there.
+            // first reserved range there.
             let mem_size = memory_manager
-                .reserved_regions()
+                .reserved_ranges()
                 .into_iter()
-                .map(|(base, _)| base)
+                .map(|range| range.start)
                 .filter(|&base| base >= layout::RAM_64BIT_START.0)
                 .fold(mem_size, cmp::min);
             let mem_below_4g = cmp::min(layout::MEM_32BIT_RESERVED_START.0, mem_size);
@@ -2182,7 +2292,15 @@ impl DeviceManager {
                 mem_above_4g,
                 reset_evt,
                 vcpus_kill_signalled,
+                state_from_id(snapshot, legacy::CMOS_SNAPSHOT_ID)
+                    .map_err(DeviceManagerError::RestoreGetState)?,
             )));
+
+            let id = legacy::CMOS_SNAPSHOT_ID.to_string();
+            self.device_tree
+                .lock()
+                .unwrap()
+                .insert(id.clone(), device_node!(id, cmos));
 
             self.bus_devices
                 .push(Arc::clone(&cmos) as Arc<dyn BusDeviceSync>);
@@ -2230,7 +2348,15 @@ impl DeviceManager {
             .allocate_irq()
             .unwrap();
 
-        let rtc_device = Arc::new(Mutex::new(legacy::Rtc::new()));
+        let rtc_device = Arc::new(Mutex::new(legacy::Rtc::new(
+            state_from_id(snapshot, legacy::RTC_SNAPSHOT_ID)
+                .map_err(DeviceManagerError::RestoreGetState)?,
+        )));
+        let id = legacy::RTC_SNAPSHOT_ID.to_string();
+        self.device_tree
+            .lock()
+            .unwrap()
+            .insert(id.clone(), device_node!(id, rtc_device));
 
         self.bus_devices
             .push(Arc::clone(&rtc_device) as Arc<dyn BusDeviceSync>);
@@ -2605,6 +2731,7 @@ impl DeviceManager {
                 self.console.socket = Some(listener);
                 Endpoint::Socket(Arc::new(inner))
             }
+            ConsoleTransport::TcpListen(listener) => Endpoint::TcpListen(listener),
             ConsoleTransport::Null => Endpoint::Null,
             ConsoleTransport::Off => return Ok(None),
         };
@@ -2650,13 +2777,11 @@ impl DeviceManager {
             .insert(id.clone(), device_node!(id, virtio_console_device));
 
         // Only provide a resizer (for SIGWINCH handling) if the console is attached to the TTY
-        Ok(
-            if matches!(console_config.common.mode, ConsoleOutputMode::Tty) {
-                Some(console_resizer)
-            } else {
-                None
-            },
-        )
+        Ok(if matches!(console_config.output, ConsoleOutput::Tty) {
+            Some(console_resizer)
+        } else {
+            None
+        })
     }
 
     /// Adds all devices that behave like a console with respect to the VM
@@ -2682,7 +2807,8 @@ impl DeviceManager {
             ConsoleTransport::Off
             | ConsoleTransport::Null
             | ConsoleTransport::Pty(_)
-            | ConsoleTransport::Socket(_) => None,
+            | ConsoleTransport::Socket(_)
+            | ConsoleTransport::TcpListen(_) => None,
         };
 
         if !matches!(console_info.serial, ConsoleTransport::Off) {
@@ -2690,7 +2816,8 @@ impl DeviceManager {
             self.serial_manager = match console_info.serial {
                 ConsoleTransport::Pty(_)
                 | ConsoleTransport::Tty(_)
-                | ConsoleTransport::Socket(_) => {
+                | ConsoleTransport::Socket(_)
+                | ConsoleTransport::TcpListen(_) => {
                     let serial_manager = SerialManager::new(serial, console_info.serial)
                         .map_err(DeviceManagerError::CreateSerialManager)?;
                     if let Some(mut serial_manager) = serial_manager {
@@ -2718,7 +2845,8 @@ impl DeviceManager {
                 ConsoleTransport::Off
                 | ConsoleTransport::Null
                 | ConsoleTransport::Pty(_)
-                | ConsoleTransport::Socket(_) => None,
+                | ConsoleTransport::Socket(_)
+                | ConsoleTransport::TcpListen(_) => None,
             };
             if let Some(writer) = debug_console_writer {
                 let _ = self.add_debug_console_device(writer)?;
@@ -2734,9 +2862,7 @@ impl DeviceManager {
     #[cfg(not(target_arch = "riscv64"))]
     fn add_tpm_device(&mut self, tpm_path: &Path) -> DeviceManagerResult<Arc<Mutex<tpm::Tpm>>> {
         // Create TPM Device
-        let tpm = tpm::Tpm::new(tpm_path).map_err(|e| {
-            DeviceManagerError::CreateTpmDevice(anyhow!("Failed to create TPM Device : {e:?}"))
-        })?;
+        let tpm = tpm::Tpm::new(tpm_path).map_err(DeviceManagerError::CreateTpmDevice)?;
         let tpm = Arc::new(Mutex::new(tpm));
 
         // Add TPM Device to mmio
@@ -2863,6 +2989,7 @@ impl DeviceManager {
                     self.force_access_platform,
                     state_from_id(snapshot, id.as_str())
                         .map_err(DeviceManagerError::RestoreGetState)?,
+                    self.postcopy_handler(),
                 ) {
                     Ok(vub_device) => vub_device,
                     Err(e) => {
@@ -2914,16 +3041,10 @@ impl DeviceManager {
                 if let Some(rate_limiter_cfg) = disk_cfg.rate_limiter_config.as_ref() {
                     // Create an anonymous RateLimiterGroup that is dropped when the Disk
                     // is dropped.
-                    let bw = rate_limiter_cfg.bandwidth.unwrap_or_default();
-                    let ops = rate_limiter_cfg.ops.unwrap_or_default();
                     let mut rate_limit_group = RateLimiterGroup::new(
                         disk_cfg.pci_common.id.as_ref().unwrap(),
-                        bw.size,
-                        bw.one_time_burst.unwrap_or(0),
-                        bw.refill_time,
-                        ops.size,
-                        ops.one_time_burst.unwrap_or(0),
-                        ops.refill_time,
+                        rate_limiter_cfg.bandwidth.and_then(|b| b.token_bucket()),
+                        rate_limiter_cfg.ops.and_then(|o| o.token_bucket()),
                     )
                     .map_err(DeviceManagerError::RateLimiterGroupCreate)?;
 
@@ -2942,14 +3063,11 @@ impl DeviceManager {
                     None
                 };
 
-            let queue_affinity = if let Some(queue_affinity) = disk_cfg.queue_affinity.as_ref() {
-                queue_affinity
-                    .iter()
-                    .map(|a| (a.queue_index, a.host_cpus.clone()))
-                    .collect()
-            } else {
-                BTreeMap::new()
-            };
+            let queue_affinity: BTreeMap<_, _> = disk_cfg
+                .queue_affinity
+                .iter()
+                .map(|a| (a.queue_index, a.host_cpus.clone()))
+                .collect();
 
             let mut virtio_block = virtio_devices::Block::new(
                 id.clone(),
@@ -3017,12 +3135,19 @@ impl DeviceManager {
         &mut self,
         snapshot: Option<&Snapshot>,
     ) -> DeviceManagerResult<()> {
-        let mut block_devices = self.config.lock().unwrap().disks.take();
-        if let Some(disk_list_cfg) = &mut block_devices {
-            for disk_cfg in disk_list_cfg.iter_mut() {
-                let device = self.make_virtio_block_device(disk_cfg, false, snapshot)?;
-                self.virtio_devices.push(device);
+        let mut block_devices = take(&mut self.config.lock().unwrap().disks);
+        for disk_cfg in block_devices.iter_mut() {
+            if snapshot.is_some()
+                && !self
+                    .device_tree
+                    .lock()
+                    .unwrap()
+                    .has_pci_device(&disk_cfg.pci_common)
+            {
+                continue;
             }
+            let device = self.make_virtio_block_device(disk_cfg, false, snapshot)?;
+            self.virtio_devices.push(device);
         }
         self.config.lock().unwrap().disks = block_devices;
 
@@ -3069,6 +3194,7 @@ impl DeviceManager {
                     self.force_access_platform,
                     state_from_id(snapshot, id.as_str())
                         .map_err(DeviceManagerError::RestoreGetState)?,
+                    self.postcopy_handler(),
                     net_cfg.offload_tso,
                     net_cfg.offload_ufo,
                     net_cfg.offload_csum,
@@ -3114,10 +3240,19 @@ impl DeviceManager {
                     )
                     .map_err(DeviceManagerError::CreateVirtioNet)?,
                 ))
-            } else if let Some(fds) = &net_cfg.fds {
+            } else if !net_cfg.fds.is_empty() {
+                let borrowed = net_cfg
+                    .fds
+                    .iter()
+                    .map(|fd| {
+                        fd.as_ref()
+                            .map(|fd| fd.as_fd())
+                            .ok_or(DeviceManagerError::MissingTapFd)
+                    })
+                    .collect::<DeviceManagerResult<Vec<_>>>()?;
                 let net = virtio_devices::Net::from_tap_fds(
                     id.clone(),
-                    fds,
+                    &borrowed,
                     guest_mac,
                     net_cfg.mtu,
                     self.force_access_platform | net_cfg.pci_common.iommu.attached(),
@@ -3133,11 +3268,6 @@ impl DeviceManager {
                     net_cfg.offload_csum,
                 )
                 .map_err(DeviceManagerError::CreateVirtioNet)?;
-
-                // SAFETY: 'fds' are valid because TAP devices are created successfully
-                unsafe {
-                    self.config.lock().unwrap().add_preserved_fds(fds.clone());
-                }
 
                 Arc::new(Mutex::new(net))
             } else {
@@ -3190,12 +3320,19 @@ impl DeviceManager {
 
     /// Add virto-net and vhost-user-net devices
     fn make_virtio_net_devices(&mut self, snapshot: Option<&Snapshot>) -> DeviceManagerResult<()> {
-        let mut net_devices = self.config.lock().unwrap().net.take();
-        if let Some(net_list_cfg) = &mut net_devices {
-            for net_cfg in net_list_cfg.iter_mut() {
-                let device = self.make_virtio_net_device(net_cfg, snapshot)?;
-                self.virtio_devices.push(device);
+        let mut net_devices = take(&mut self.config.lock().unwrap().net);
+        for net_cfg in net_devices.iter_mut() {
+            if snapshot.is_some()
+                && !self
+                    .device_tree
+                    .lock()
+                    .unwrap()
+                    .has_pci_device(&net_cfg.pci_common)
+            {
+                continue;
             }
+            let device = self.make_virtio_net_device(net_cfg, snapshot)?;
+            self.virtio_devices.push(device);
         }
         self.config.lock().unwrap().net = net_devices;
 
@@ -3316,23 +3453,110 @@ impl DeviceManager {
         let mut node = device_node!(id);
 
         if let Some(generic_vhost_user_socket) = generic_vhost_user_cfg.socket.to_str() {
-            let generic_vhost_user_device = Arc::new(Mutex::new(
-                vhost_user::GenericVhostUser::new(
-                    id.clone(),
-                    generic_vhost_user_socket,
-                    generic_vhost_user_cfg.queue_sizes.clone(),
-                    generic_vhost_user_cfg.device_type,
-                    None,
-                    self.seccomp_action.clone(),
-                    self.exit_evt
-                        .try_clone()
-                        .map_err(DeviceManagerError::EventFd)?,
-                    self.force_access_platform,
-                    state_from_id(snapshot, id.as_str())
-                        .map_err(DeviceManagerError::RestoreGetState)?,
-                )
-                .map_err(DeviceManagerError::CreateGenericVhostUser)?,
-            ));
+            let (mut vhost_user_device, shmem_sizes) = vhost_user::GenericVhostUser::new(
+                id.clone(),
+                generic_vhost_user_socket,
+                generic_vhost_user_cfg.queue_sizes.to_vec(),
+                generic_vhost_user_cfg.device_type,
+                self.seccomp_action.clone(),
+                self.exit_evt
+                    .try_clone()
+                    .map_err(DeviceManagerError::EventFd)?,
+                self.force_access_platform,
+                state_from_id(snapshot, id.as_str())
+                    .map_err(DeviceManagerError::RestoreGetState)?,
+                self.postcopy_handler(),
+            )
+            .map_err(DeviceManagerError::CreateGenericVhostUser)?;
+
+            let mut total_size = 0u64;
+            let mut region_list = Vec::with_capacity(shmem_sizes.len());
+            for len in shmem_sizes {
+                let offset = if len == 0 {
+                    total_size
+                } else {
+                    if !is_page_size_aligned(len) {
+                        return Err(DeviceManagerError::ShmemRangeAllocation);
+                    }
+                    let offset = total_size;
+                    total_size = total_size
+                        .checked_add(len)
+                        .ok_or(DeviceManagerError::ShmemRangeAllocation)?;
+                    offset
+                };
+                region_list.push(virtio_devices::VirtioSharedMemory { offset, len });
+            }
+
+            if total_size > 0 {
+                let bar_size = total_size
+                    .checked_next_power_of_two()
+                    .ok_or(DeviceManagerError::ShmemRangeAllocation)?;
+                let restored_addr =
+                    if let Some(existing_node) = self.device_tree.lock().unwrap().get(&id) {
+                        // PCI BARs are stored on the child PCI node as
+                        // `Resource::PciBar`, so the generic-vhost-user node owns
+                        // at most one `MmioAddressRange` for its shared memory BAR.
+                        let mut restored = None;
+                        for resource in &existing_node.resources {
+                            match resource {
+                                Resource::MmioAddressRange { base, size } => {
+                                    if restored.is_some() {
+                                        return Err(DeviceManagerError::ResourceAlreadyExists);
+                                    }
+                                    if *size != bar_size {
+                                        return Err(DeviceManagerError::ShmemRangeAllocation);
+                                    }
+                                    restored = Some(GuestAddress(*base));
+                                }
+                                _ => {
+                                    error!("Unexpected resource {resource:?} for {id}");
+                                }
+                            }
+                        }
+                        if restored.is_none() {
+                            return Err(DeviceManagerError::ShmemRangeAllocation);
+                        }
+                        restored
+                    } else {
+                        None
+                    };
+                let mem64_allocator = &self.pci_segments
+                    [generic_vhost_user_cfg.pci_common.pci_segment as usize]
+                    .mem64_allocator;
+                let addr = mem64_allocator
+                    .lock()
+                    .unwrap()
+                    .allocate(restored_addr, bar_size, Some(bar_size))
+                    .ok_or(DeviceManagerError::ShmemRangeAllocation)?;
+
+                let slot_allocator =
+                    Arc::clone(self.memory_manager.lock().unwrap().memory_slot_allocator());
+                let shm_list = match virtio_devices::VirtioSharedMemoryList::new(
+                    addr,
+                    bar_size,
+                    region_list,
+                    Arc::clone(&self.address_manager.vm),
+                    slot_allocator,
+                ) {
+                    Ok(shm_list) => shm_list,
+                    Err(err) => {
+                        error!("Failed to initialize shared memory BAR for {id}: {err}");
+                        mem64_allocator.lock().unwrap().free(addr, bar_size);
+                        return Err(DeviceManagerError::ShmemRangeAllocation);
+                    }
+                };
+
+                // Update the node with correct resource information.
+                node.resources.push(Resource::MmioAddressRange {
+                    base: addr.raw_value(),
+                    size: bar_size,
+                });
+
+                virtio_devices::VirtioDevice::set_shm_regions(&mut vhost_user_device, shm_list)
+                    .unwrap();
+            }
+
+            let generic_vhost_user_device = Arc::new(Mutex::new(vhost_user_device));
 
             // Update the device tree with the migratable device.
             node.migratable =
@@ -3355,12 +3579,18 @@ impl DeviceManager {
         snapshot: Option<&Snapshot>,
     ) -> DeviceManagerResult<()> {
         let mut generic_vhost_user_devices = self.config.lock().unwrap().generic_vhost_user.clone();
-        if let Some(generic_vhost_user_list_cfg) = &mut generic_vhost_user_devices {
-            for generic_vhost_user_cfg in generic_vhost_user_list_cfg.iter_mut() {
-                let device =
-                    self.make_generic_vhost_user_device(generic_vhost_user_cfg, snapshot)?;
-                self.virtio_devices.push(device);
+        for generic_vhost_user_cfg in generic_vhost_user_devices.iter_mut() {
+            if snapshot.is_some()
+                && !self
+                    .device_tree
+                    .lock()
+                    .unwrap()
+                    .has_pci_device(&generic_vhost_user_cfg.pci_common)
+            {
+                continue;
             }
+            let device = self.make_generic_vhost_user_device(generic_vhost_user_cfg, snapshot)?;
+            self.virtio_devices.push(device);
         }
         self.config.lock().unwrap().generic_vhost_user = generic_vhost_user_devices;
 
@@ -3401,6 +3631,7 @@ impl DeviceManager {
                     self.force_access_platform,
                     state_from_id(snapshot, id.as_str())
                         .map_err(DeviceManagerError::RestoreGetState)?,
+                    self.postcopy_handler(),
                 )
                 .map_err(DeviceManagerError::CreateVirtioFs)?,
             ));
@@ -3421,12 +3652,19 @@ impl DeviceManager {
     }
 
     fn make_virtio_fs_devices(&mut self, snapshot: Option<&Snapshot>) -> DeviceManagerResult<()> {
-        let mut fs_devices = self.config.lock().unwrap().fs.take();
-        if let Some(fs_list_cfg) = &mut fs_devices {
-            for fs_cfg in fs_list_cfg.iter_mut() {
-                let device = self.make_virtio_fs_device(fs_cfg, snapshot)?;
-                self.virtio_devices.push(device);
+        let mut fs_devices = take(&mut self.config.lock().unwrap().fs);
+        for fs_cfg in fs_devices.iter_mut() {
+            if snapshot.is_some()
+                && !self
+                    .device_tree
+                    .lock()
+                    .unwrap()
+                    .has_pci_device(&fs_cfg.pci_common)
+            {
+                continue;
             }
+            let device = self.make_virtio_fs_device(fs_cfg, snapshot)?;
+            self.virtio_devices.push(device);
         }
         self.config.lock().unwrap().fs = fs_devices;
 
@@ -3508,11 +3746,11 @@ impl DeviceManager {
                 .map_err(DeviceManagerError::PmemFileSetLen)?
         };
 
-        if size % 0x20_0000 != 0 {
+        if !size.is_multiple_of(0x20_0000) {
             return Err(DeviceManagerError::PmemSizeNotAligned);
         }
 
-        let (region_base, region_size) = if let Some((base, size)) = region_range {
+        let (region_base, region_size) = if let Some((base, _)) = region_range {
             // The memory needs to be 2MiB aligned in order to support
             // hugepages.
             self.pci_segments[pmem_cfg.pci_common.pci_segment as usize]
@@ -3553,32 +3791,20 @@ impl DeviceManager {
                 },
         )
         .map_err(DeviceManagerError::NewMmapRegion)?;
-        let host_addr = mmap_region.as_ptr();
-
-        // SAFETY: host_addr points to region_size bytes of mmap-allocated memory.
-        let mem_slot = unsafe {
-            let region_size = region_size.try_into().unwrap();
-            self.memory_manager
-                .lock()
-                .unwrap()
-                .create_userspace_mapping(
-                    region_base,
-                    region_size,
-                    host_addr,
-                    false,
-                    false,
-                    false,
-                    hypervisor::MemoryVisibility::Shared,
-                )
-                .map_err(DeviceManagerError::MemoryManager)
-        }?;
-
-        let mapping = UserspaceMapping {
-            mem_slot,
-            addr: GuestAddress(region_base),
-            mapping: Arc::new(mmap_region),
-            mergeable: false,
-        };
+        let mapping = GuestRegion::from_mmap(
+            mmap_region,
+            GuestAddress(region_base),
+            Arc::clone(&self.address_manager.vm),
+            Arc::clone(self.memory_manager.lock().unwrap().memory_slot_allocator()),
+            false,
+            false,
+            false,
+            hypervisor::MemoryVisibility::Shared,
+        )
+        .map_err(DeviceManagerError::RegisterGuestRegion)?;
+        mapping
+            .register()
+            .map_err(DeviceManagerError::RegisterGuestRegion)?;
 
         let virtio_pmem_device = Arc::new(Mutex::new(
             virtio_devices::Pmem::new(
@@ -3616,12 +3842,19 @@ impl DeviceManager {
 
     fn make_virtio_pmem_devices(&mut self, snapshot: Option<&Snapshot>) -> DeviceManagerResult<()> {
         // Add virtio-pmem if required
-        let mut pmem_devices = self.config.lock().unwrap().pmem.take();
-        if let Some(pmem_list_cfg) = &mut pmem_devices {
-            for pmem_cfg in pmem_list_cfg.iter_mut() {
-                let device = self.make_virtio_pmem_device(pmem_cfg, snapshot)?;
-                self.virtio_devices.push(device);
+        let mut pmem_devices = take(&mut self.config.lock().unwrap().pmem);
+        for pmem_cfg in pmem_devices.iter_mut() {
+            if snapshot.is_some()
+                && !self
+                    .device_tree
+                    .lock()
+                    .unwrap()
+                    .has_pci_device(&pmem_cfg.pci_common)
+            {
+                continue;
             }
+            let device = self.make_virtio_pmem_device(pmem_cfg, snapshot)?;
+            self.virtio_devices.push(device);
         }
         self.config.lock().unwrap().pmem = pmem_devices;
 
@@ -3648,8 +3881,12 @@ impl DeviceManager {
             .socket
             .to_str()
             .ok_or(DeviceManagerError::CreateVsockConvertPath)?;
-        let backend = vsock::VsockUnixBackend::new(vsock_cfg.cid, socket_path.to_string())
-            .map_err(DeviceManagerError::CreateVsockBackend)?;
+        let backend = vsock::VsockUnixBackend::new(
+            vsock_cfg.cid,
+            socket_path.to_string(),
+            vsock_cfg.socket_type,
+        )
+        .map_err(DeviceManagerError::CreateVsockBackend)?;
 
         let vsock_device = Arc::new(Mutex::new(
             virtio_devices::Vsock::new(
@@ -3689,7 +3926,14 @@ impl DeviceManager {
         snapshot: Option<&Snapshot>,
     ) -> DeviceManagerResult<()> {
         let mut vsock = self.config.lock().unwrap().vsock.take();
-        if let Some(vsock_cfg) = &mut vsock {
+        if let Some(vsock_cfg) = &mut vsock
+            && (snapshot.is_none()
+                || self
+                    .device_tree
+                    .lock()
+                    .unwrap()
+                    .has_pci_device(&vsock_cfg.pci_common))
+        {
             let device = self.make_virtio_vsock_device(vsock_cfg, snapshot)?;
             self.virtio_devices.push(device);
         }
@@ -3920,11 +4164,12 @@ impl DeviceManager {
             .to_str()
             .ok_or(DeviceManagerError::CreateVdpaConvertPath)?;
 
+        let memory = self.memory_manager.lock().unwrap().guest_memory();
         let vdpa_device = Arc::new(Mutex::new(
             virtio_devices::Vdpa::new(
                 id.clone(),
                 device_path,
-                self.memory_manager.lock().unwrap().guest_memory(),
+                memory.clone(),
                 vdpa_cfg.num_queues,
                 state_from_id(snapshot, id.as_str())
                     .map_err(DeviceManagerError::RestoreGetState)?,
@@ -3935,8 +4180,23 @@ impl DeviceManager {
         // Create the DMA handler that is required by the vDPA device
         let vdpa_mapping = Arc::new(VdpaDmaMapping::new(
             Arc::clone(&vdpa_device),
-            Arc::new(self.memory_manager.lock().unwrap().guest_memory()),
+            Arc::new(memory.clone()),
         ));
+
+        if !vdpa_cfg.pci_common.iommu.attached() {
+            // Virtio-mem maps individual blocks through its DMA handler.
+            let mm = self.memory_manager.lock().unwrap();
+            for zone in mm.memory_zones().values() {
+                for region in zone.regions() {
+                    let gpa = region.start_addr().raw_value();
+                    vdpa_mapping
+                        .map(gpa, gpa, region.len())
+                        .map_err(DeviceManagerError::VirtioDmaMap)?;
+                }
+            }
+            let notifier = Arc::downgrade(&vdpa_mapping);
+            memory.add_notifier(notifier);
+        }
 
         self.device_tree
             .lock()
@@ -3952,12 +4212,19 @@ impl DeviceManager {
 
     fn make_vdpa_devices(&mut self, snapshot: Option<&Snapshot>) -> DeviceManagerResult<()> {
         // Add vdpa if required
-        let mut vdpa_devices = self.config.lock().unwrap().vdpa.take();
-        if let Some(vdpa_list_cfg) = &mut vdpa_devices {
-            for vdpa_cfg in vdpa_list_cfg.iter_mut() {
-                let device = self.make_vdpa_device(vdpa_cfg, snapshot)?;
-                self.virtio_devices.push(device);
+        let mut vdpa_devices = take(&mut self.config.lock().unwrap().vdpa);
+        for vdpa_cfg in vdpa_devices.iter_mut() {
+            if snapshot.is_some()
+                && !self
+                    .device_tree
+                    .lock()
+                    .unwrap()
+                    .has_pci_device(&vdpa_cfg.pci_common)
+            {
+                continue;
             }
+            let device = self.make_vdpa_device(vdpa_cfg, snapshot)?;
+            self.virtio_devices.push(device);
         }
         self.config.lock().unwrap().vdpa = vdpa_devices;
 
@@ -3999,14 +4266,14 @@ impl DeviceManager {
                 self.address_manager
                     .vm
                     .create_passthrough_device()
-                    .map_err(|e| DeviceManagerError::CreatePassthroughDevice(e.into()))?,
+                    .map_err(DeviceManagerError::CreatePassthroughDevice)?,
             );
         }
 
         self.add_vfio_device(device_cfg, snapshot)
     }
 
-    fn create_vfio_ops(&self) -> DeviceManagerResult<Arc<dyn VfioOps>> {
+    fn create_vfio_context(&self) -> DeviceManagerResult<Arc<VfioContext>> {
         let passthrough_device = self
             .passthrough_device
             .as_ref()
@@ -4016,15 +4283,16 @@ impl DeviceManager {
             .try_clone()
             .map_err(DeviceManagerError::VfioCreate)?;
 
-        let iommufd_on = self
-            .config
-            .lock()
-            .unwrap()
-            .platform
-            .as_ref()
-            .is_some_and(|p| p.iommufd);
+        let (iommufd_on, p2p_dma) = {
+            let config = self.config.lock().unwrap();
+            let platform = config.platform.as_ref();
+            (
+                platform.is_none_or(|p| p.iommufd),
+                platform.is_none_or(|p| p.vfio_p2p_dma),
+            )
+        };
 
-        if iommufd_on {
+        let ops: Arc<dyn VfioOps> = if iommufd_on {
             #[cfg(feature = "kvm")]
             {
                 let iommufd_fd = self
@@ -4033,24 +4301,19 @@ impl DeviceManager {
                     .unwrap()
                     .platform
                     .as_ref()
-                    .and_then(|p| p.iommufd_fd);
-                let iommufd = match iommufd_fd {
+                    .map(|p| p.iommufd_fd.clone())
+                    .unwrap_or_default();
+                let iommufd = match iommufd_fd.as_ref() {
                     Some(fd) => {
-                        info!("Using vfio cdev mode with externally-supplied iommufd fd: {fd}.");
-                        // Dup so the IommuFd owns its own File; the
-                        // caller-supplied fd is kept alive across reboot
-                        // via VmConfig::preserved_fds.
-                        // SAFETY: FFI call to dup. Trivially safe.
-                        let dup_fd = unsafe { libc::dup(fd) };
-                        if dup_fd < 0 {
-                            return Err(DeviceManagerError::VfioDupFd(io::Error::last_os_error()));
-                        }
-                        // SAFETY: dup_fd is valid and can be owned by this File
-                        let file = unsafe { File::from_raw_fd(dup_fd) };
-                        // SAFETY: fd is a valid open iommufd
-                        unsafe {
-                            self.config.lock().unwrap().add_preserved_fds(vec![fd]);
-                        }
+                        info!(
+                            "Using vfio cdev mode with externally-supplied iommufd fd: {}.",
+                            fd.as_raw_fd()
+                        );
+                        let file = fd
+                            .as_fd()
+                            .try_clone_to_owned()
+                            .map(File::from)
+                            .map_err(DeviceManagerError::VfioDupFd)?;
                         IommuFd::new_from_fd(file)
                     }
                     None => {
@@ -4060,22 +4323,32 @@ impl DeviceManager {
                 };
                 let vfio_iommufd = VfioIommufd::new(Arc::new(iommufd), None, Some(Arc::new(dup)))
                     .map_err(DeviceManagerError::VfioCreate)?;
-                Ok(Arc::new(vfio_iommufd))
+                Arc::new(vfio_iommufd)
             }
             #[cfg(not(feature = "kvm"))]
-            Err(DeviceManagerError::IommufdNotSupported)
+            return Err(DeviceManagerError::IommufdNotSupported);
         } else {
-            info!("Using vfio legacy mode with vfio container/group.");
-            Ok(Arc::new(
+            warn!(
+                "Legacy VFIO container/group support is deprecated and will be removed in a future release. \
+                 Use --platform iommufd=on instead (requires KVM)."
+            );
+            Arc::new(
                 VfioContainer::new(Some(Arc::new(dup))).map_err(DeviceManagerError::VfioCreate)?,
-            ))
-        }
+            )
+        };
+        let dma_mapping = Arc::new(VfioDmaMapping::new(
+            Arc::clone(&ops),
+            Arc::new(self.memory_manager.lock().unwrap().guest_memory()),
+            Arc::clone(&self.mmio_regions),
+            p2p_dma,
+        ));
+        Ok(Arc::new(VfioContext { ops, dma_mapping }))
     }
 
     // Build a VfioDevice from an externally-opened vfio cdev FD:
     // The caller's FD is dup'd so the dup can be owned (and closed
     // on drop) by the VfioDevice, while the original FD is kept alive
-    // for the lifetime of the VM via VmConfig::preserved_fds. This
+    // for the lifetime of the device config. This
     // lets the cdev FD survive a VM reboot.
     //
     // Returns the built VfioDevice together with a diagnostic path
@@ -4083,14 +4356,15 @@ impl DeviceManager {
     #[cfg(feature = "kvm")]
     fn create_vfio_device_from_fd(
         &self,
-        fd: i32,
+        fd: BorrowedFd<'_>,
+        already_bound: bool,
         vfio_ops: &Arc<dyn VfioOps>,
         attach_ioas: bool,
     ) -> DeviceManagerResult<(VfioDevice, PathBuf)> {
-        let already_bound = {
+        {
             let config = self.config.lock().unwrap();
             assert!(
-                config.platform.as_ref().is_some_and(|p| p.iommufd),
+                config.platform.as_ref().is_none_or(|p| p.iommufd),
                 "DeviceConfig::validate enforces iommufd when fd is set",
             );
             assert!(
@@ -4100,21 +4374,12 @@ impl DeviceManager {
                     .is_some_and(|p| p.iommufd_fd.is_some()),
                 "DeviceConfig::validate enforces iommufd_fd when device fd is set",
             );
-            // If a cdev fd was preserved on a prior boot, it is already bound
-            // to an iommufd instance
-            config
-                .preserved_fds
-                .as_ref()
-                .is_some_and(|s| s.contains(&fd))
-        };
-
-        // SAFETY: FFI call to dup. Trivially safe.
-        let dup_fd = unsafe { libc::dup(fd) };
-        if dup_fd < 0 {
-            return Err(DeviceManagerError::VfioDupFd(io::Error::last_os_error()));
         }
-        // SAFETY: dup_fd is a freshly-opened fd owned by this File.
-        let file = unsafe { File::from_raw_fd(dup_fd) };
+
+        let file = fd
+            .try_clone_to_owned()
+            .map(File::from)
+            .map_err(DeviceManagerError::VfioDupFd)?;
         let vfio_iommufd = (Arc::clone(vfio_ops) as Arc<dyn Any + Send + Sync>)
             .downcast::<VfioIommufd>()
             .map_err(|_| DeviceManagerError::ExpectedIommufdBackend)?;
@@ -4129,16 +4394,9 @@ impl DeviceManager {
                 .map_err(DeviceManagerError::VfioCreate)?
         };
 
-        // SAFETY: fd is a valid open vfio cdev FD; the VfioDevice only
-        // holds a dup, so VmConfig can safely take ownership of the
-        // original.
-        unsafe {
-            self.config.lock().unwrap().add_preserved_fds(vec![fd]);
-        }
-
         // Diagnostic-only: resolve the FD back to the path it was opened
         // from, falling back to /proc/self/fd/<n>.
-        let fd_link = PathBuf::from(format!("/proc/self/fd/{fd}"));
+        let fd_link = PathBuf::from(format!("/proc/self/fd/{}", fd.as_raw_fd()));
         let device_path = fs::read_link(&fd_link).unwrap_or(fd_link);
         Ok((vfio_device, device_path))
     }
@@ -4147,10 +4405,10 @@ impl DeviceManager {
     fn add_smmuv3(
         &mut self,
         key: &str,
-        vfio_ops: &Arc<dyn VfioOps>,
+        vfio_context: &Arc<VfioContext>,
         dev_id: u32,
     ) -> DeviceManagerResult<&Smmuv3Iommufd> {
-        let vfio_iommufd = (Arc::clone(vfio_ops) as Arc<dyn Any + Send + Sync>)
+        let vfio_iommufd = (Arc::clone(&vfio_context.ops) as Arc<dyn Any + Send + Sync>)
             .downcast::<VfioIommufd>()
             .map_err(|_| DeviceManagerError::ExpectedIommufdBackend)?;
         let viommu = Arc::new(
@@ -4166,27 +4424,14 @@ impl DeviceManager {
         let index = self.smmuv3s.len();
         let smmuv3_id = format!("{SMMUV3_DEVICE_NAME}_{index}");
 
-        let event_irq = self
-            .address_manager
-            .allocator
-            .lock()
-            .unwrap()
-            .allocate_irq()
-            .unwrap();
-        let gerror_irq = self
-            .address_manager
-            .allocator
-            .lock()
-            .unwrap()
-            .allocate_irq()
-            .unwrap();
-        let sync_irq = self
-            .address_manager
-            .allocator
-            .lock()
-            .unwrap()
-            .allocate_irq()
-            .unwrap();
+        let (event_irq, gerror_irq, sync_irq) = {
+            let mut allocator = self.address_manager.allocator.lock().unwrap();
+            (
+                allocator.allocate_irq().unwrap(),
+                allocator.allocate_irq().unwrap(),
+                allocator.allocate_irq().unwrap(),
+            )
+        };
 
         let interrupts = Smmuv3Interrupts {
             event: interrupt_manager
@@ -4235,9 +4480,6 @@ impl DeviceManager {
         .map_err(DeviceManagerError::Smmuv3)?;
         let smmuv3_device = Arc::clone(smmu.device());
 
-        self.bus_devices
-            .push(Arc::clone(&smmuv3_device) as Arc<dyn BusDeviceSync>);
-
         self.address_manager
             .mmio_bus
             .insert(
@@ -4247,21 +4489,28 @@ impl DeviceManager {
             )
             .map_err(DeviceManagerError::BusError)?;
 
+        self.bus_devices
+            .push(Arc::clone(&smmuv3_device) as Arc<dyn BusDeviceSync>);
         self.device_tree
             .lock()
             .unwrap()
             .insert(smmuv3_id.clone(), device_node!(smmuv3_id, smmuv3_device));
 
-        Ok(self.smmuv3s.entry(key.to_string()).or_insert(smmu))
+        Ok(&self
+            .smmuv3s
+            .entry(key.to_string())
+            .or_insert((smmu, Arc::clone(vfio_context)))
+            .0)
     }
 
     #[cfg(all(target_arch = "aarch64", feature = "kvm"))]
     fn find_physical_iommu(device_cfg: &DeviceConfig) -> DeviceManagerResult<String> {
-        let pci_dir: PathBuf = match (&device_cfg.path, device_cfg.fd) {
+        let pci_dir: PathBuf = match (&device_cfg.path, device_cfg.fd.as_ref()) {
             (Some(path), None) => path.clone(),
             (None, Some(fd)) => {
                 use std::mem::zeroed;
 
+                let fd = fd.as_raw_fd();
                 // SAFETY: `libc::stat` is plain-old-data, so an all-zero value is valid.
                 let mut st: libc::stat = unsafe { zeroed() };
                 // SAFETY: `fstat` only writes into `st`; `fd` is a valid open cdev fd.
@@ -4313,7 +4562,7 @@ impl DeviceManager {
     fn attach_vfio_to_smmuv3(
         &mut self,
         device_cfg: &DeviceConfig,
-        vfio_ops: &Arc<dyn VfioOps>,
+        vfio_context: &Arc<VfioContext>,
         device: &Arc<VfioDevice>,
         bdf: PciBdf,
     ) -> DeviceManagerResult<Option<PasidCap>> {
@@ -4323,8 +4572,8 @@ impl DeviceManager {
             .iommufd_dev_id
             .ok_or(DeviceManagerError::IommufdDevIdMissing)?;
         let smmuv3 = match self.smmuv3s.get(&key) {
-            Some(smmuv3) => smmuv3,
-            None => self.add_smmuv3(&key, vfio_ops, dev_id)?,
+            Some((smmuv3, _)) => smmuv3,
+            None => self.add_smmuv3(&key, vfio_context, dev_id)?,
         };
         let viommu = Arc::clone(smmuv3.backend());
         let endpoint = Arc::clone(device) as Arc<dyn AttachHwpt>;
@@ -4383,20 +4632,14 @@ impl DeviceManager {
         // iommufd support. Devices behind an emulated SMMUv3 already share a
         // single VfioOps, whichever instance they are attached to, since
         // their translation is programmed through iommufd.
-        let vfio_ops = if device_cfg.pci_common.iommu.attached() && !smmuv3_attached {
-            let vfio_ops = self.create_vfio_ops()?;
-
-            let vfio_mapping = Arc::new(VfioDmaMapping::new(
-                Arc::clone(&vfio_ops),
-                Arc::new(self.memory_manager.lock().unwrap().guest_memory()),
-                Arc::clone(&self.mmio_regions),
-            ));
+        let vfio_context = if device_cfg.pci_common.iommu == IommuType::Virtio {
+            let vfio_context = self.create_vfio_context()?;
 
             if let Some(iommu) = &self.iommu_device {
-                iommu
-                    .lock()
-                    .unwrap()
-                    .add_external_mapping(pci_device_bdf.into(), vfio_mapping);
+                iommu.lock().unwrap().add_external_mapping(
+                    pci_device_bdf.into(),
+                    Arc::clone(&vfio_context.dma_mapping),
+                );
             } else {
                 return Err(DeviceManagerError::MissingVirtualIommu);
             }
@@ -4408,19 +4651,20 @@ impl DeviceManager {
                 );
             }
 
-            vfio_ops
-        } else if let Some(vfio_ops) = &self.vfio_ops {
-            Arc::clone(vfio_ops)
+            vfio_context
+        } else if let Some(vfio_context) = self.vfio_context.upgrade() {
+            vfio_context
         } else {
-            let vfio_ops = self.create_vfio_ops()?;
+            let vfio_context = self.create_vfio_context()?;
             needs_dma_mapping = true;
-            self.vfio_ops = Some(Arc::clone(&vfio_ops));
+            self.vfio_context = Arc::downgrade(&vfio_context);
 
-            vfio_ops
+            vfio_context
         };
+        let vfio_ops = Arc::clone(&vfio_context.ops);
 
         // Devices behind an emulated SMMUv3 are attached to its vIOMMU, not the IOAS.
-        let (vfio_device, device_path) = match (&device_cfg.path, device_cfg.fd) {
+        let (vfio_device, device_path) = match (&device_cfg.path, device_cfg.fd.as_ref()) {
             (Some(path), None) => {
                 let vfio_device = VfioDevice::new(
                     path,
@@ -4434,7 +4678,8 @@ impl DeviceManager {
                 #[cfg(feature = "kvm")]
                 {
                     self.create_vfio_device_from_fd(
-                        fd,
+                        fd.as_fd(),
+                        device_cfg.iommufd_dev_id.is_some(),
                         &(Arc::clone(&vfio_ops) as Arc<dyn VfioOps>),
                         !smmuv3_attached,
                     )?
@@ -4453,30 +4698,15 @@ impl DeviceManager {
             device_cfg.iommufd_dev_id = Some(dev_id);
         }
 
-        #[cfg(all(target_arch = "aarch64", feature = "kvm"))]
-        let pasid_cap = if smmuv3_attached {
-            self.attach_vfio_to_smmuv3(device_cfg, &vfio_ops, &vfio_device, pci_device_bdf)?
-        } else {
-            None
-        };
-        #[cfg(not(all(target_arch = "aarch64", feature = "kvm")))]
-        let pasid_cap: Option<PasidCap> = None;
-
         if needs_dma_mapping {
-            let vfio_mapping = Arc::new(VfioDmaMapping::new(
-                Arc::clone(&vfio_ops),
-                Arc::new(self.memory_manager.lock().unwrap().guest_memory()),
-                Arc::clone(&self.mmio_regions),
-            ));
+            let vfio_mapping = &vfio_context.dma_mapping;
 
             #[cfg(all(feature = "kvm", feature = "sev_snp", feature = "fw_cfg"))]
             let static_map_all_ram = match self.sev_snp_shared_page_tracker.as_ref() {
                 // Confidential VM over iommufd supports shared/private tracking.
                 Some(tracker) => {
                     tracker
-                        .add_dma_mapping_handler(
-                            Arc::clone(&vfio_mapping) as Arc<dyn ExternalDmaMapping>
-                        )
+                        .add_dma_mapping_handler(vfio_mapping)
                         .map_err(DeviceManagerError::AddDmaMappingHandlerSevSnp)?;
                     false
                 }
@@ -4501,42 +4731,36 @@ impl DeviceManager {
                 // Statically map all guest RAM into the IOMMU. Do not register
                 // virtio-mem regions, as they are handled directly by the
                 // virtio-mem device itself.
-                for zone in self.memory_manager.lock().unwrap().memory_zones().values() {
+                let mm = self.memory_manager.lock().unwrap();
+                for zone in mm.memory_zones().values() {
                     for region in zone.regions() {
-                        // vfio_dma_map is unsound and ought to be marked as unsafe
-                        #[allow(unused_unsafe)]
-                        // SAFETY: GuestMemoryMmap guarantees that region points
-                        // to len bytes of valid memory starting at as_ptr()
-                        // that will only be freed with munmap().
-                        unsafe {
-                            vfio_ops.vfio_dma_map(
-                                region.start_addr().raw_value(),
-                                region.len() as usize,
-                                region.as_ptr(),
-                            )
-                        }
-                        .map_err(|e| {
-                            DeviceManagerError::VfioDmaMap(
-                                e,
-                                region.start_addr().raw_value(),
-                                region.len(),
-                            )
-                        })?;
+                        let gpa = region.start_addr().raw_value();
+                        vfio_mapping
+                            .map(gpa, gpa, region.len())
+                            .map_err(|e| DeviceManagerError::VfioDmaMap(e, gpa, region.len()))?;
                     }
                 }
+                let notifier = Arc::downgrade(&vfio_context);
+                mm.guest_memory().add_notifier(notifier);
             }
 
             for virtio_mem_device in self.virtio_mem_devices.iter() {
                 virtio_mem_device
                     .lock()
                     .unwrap()
-                    .add_dma_mapping_handler(
-                        VirtioMemMappingSource::Container,
-                        Arc::clone(&vfio_mapping) as Arc<dyn ExternalDmaMapping>,
-                    )
+                    .add_dma_mapping_handler(VirtioMemMappingSource::Container, vfio_mapping)
                     .map_err(DeviceManagerError::AddDmaMappingHandlerVirtioMem)?;
             }
         }
+
+        #[cfg(all(target_arch = "aarch64", feature = "kvm"))]
+        let pasid_cap = if smmuv3_attached {
+            self.attach_vfio_to_smmuv3(device_cfg, &vfio_context, &vfio_device, pci_device_bdf)?
+        } else {
+            None
+        };
+        #[cfg(not(all(target_arch = "aarch64", feature = "kvm")))]
+        let pasid_cap: Option<PasidCap> = None;
 
         let legacy_interrupt_group =
             if let Some(legacy_interrupt_manager) = &self.legacy_interrupt_manager {
@@ -4569,8 +4793,8 @@ impl DeviceManager {
             && device_cfg.pci_common.iommu != IommuType::Virtio;
 
         let (memory_slot_allocator, guest_memory) = {
-            let mut mm = memory_manager.lock().unwrap();
-            (mm.memory_slot_allocator(), mm.guest_memory())
+            let mm = memory_manager.lock().unwrap();
+            (Arc::clone(mm.memory_slot_allocator()), mm.guest_memory())
         };
 
         let extended_caps = pasid_cap
@@ -4611,14 +4835,15 @@ impl DeviceManager {
             resources,
         )?;
 
-        vfio_pci_device
-            .lock()
-            .unwrap()
-            .map_mmio_regions()
-            .map_err(DeviceManagerError::VfioMapRegion)?;
+        {
+            let mut vfio_pci_device = vfio_pci_device.lock().unwrap();
+            vfio_pci_device
+                .map_mmio_regions()
+                .map_err(DeviceManagerError::VfioMapRegion)?;
 
-        for mmio_region in vfio_pci_device.lock().unwrap().mmio_regions() {
-            self.mmio_regions.lock().unwrap().push(mmio_region);
+            for mmio_region in vfio_pci_device.mmio_regions() {
+                self.mmio_regions.lock().unwrap().push(mmio_region);
+            }
         }
 
         let mut node = device_node!(vfio_name, vfio_pci_device);
@@ -4626,7 +4851,10 @@ impl DeviceManager {
         // Update the device tree with correct resource information.
         node.resources = new_resources;
         node.pci_bdf = Some(pci_device_bdf);
-        node.pci_device_handle = Some(PciDeviceHandle::Vfio(Arc::clone(&vfio_pci_device)));
+        node.pci_device_handle = Some(PciDeviceHandle::Vfio {
+            device: Arc::clone(&vfio_pci_device),
+            vfio_context,
+        });
 
         self.device_tree
             .lock()
@@ -4644,11 +4872,6 @@ impl DeviceManager {
             pci_device_bdf,
             bars,
         )?;
-
-        #[cfg(all(feature = "kvm", feature = "sev_snp", feature = "fw_cfg"))]
-        if !device_cfg.pci_common.iommu.attached() {
-            self.shared_vfio_devices += 1;
-        }
 
         Ok((pci_device_bdf, vfio_name))
     }
@@ -4744,14 +4967,21 @@ impl DeviceManager {
         snapshot: Option<&Snapshot>,
     ) -> DeviceManagerResult<Vec<PciBdf>> {
         let mut iommu_attached_device_ids = Vec::new();
-        let mut devices = self.config.lock().unwrap().devices.take();
+        let mut devices = take(&mut self.config.lock().unwrap().devices);
 
-        if let Some(device_list_cfg) = &mut devices {
-            for device_cfg in device_list_cfg.iter_mut() {
-                let (device_id, _) = self.add_passthrough_device(device_cfg, snapshot)?;
-                if device_cfg.pci_common.iommu.attached() && self.iommu_device.is_some() {
-                    iommu_attached_device_ids.push(device_id);
-                }
+        for device_cfg in devices.iter_mut() {
+            if snapshot.is_some()
+                && !self
+                    .device_tree
+                    .lock()
+                    .unwrap()
+                    .has_pci_device(&device_cfg.pci_common)
+            {
+                continue;
+            }
+            let (device_id, _) = self.add_passthrough_device(device_cfg, snapshot)?;
+            if device_cfg.pci_common.iommu.attached() && self.iommu_device.is_some() {
+                iommu_attached_device_ids.push(device_id);
             }
         }
 
@@ -4802,7 +5032,7 @@ impl DeviceManager {
 
         let memory_manager = Arc::clone(&self.memory_manager);
 
-        let mut vfio_user_pci_device = VfioUserPciDevice::new(
+        let vfio_user_pci_device = VfioUserPciDevice::new(
             vfio_user_name.clone(),
             Arc::clone(&self.address_manager.vm),
             Arc::clone(&client),
@@ -4810,30 +5040,39 @@ impl DeviceManager {
                 as Arc<dyn InterruptManager<GroupConfig = MsiIrqGroupConfig>>,
             legacy_interrupt_group,
             pci_device_bdf,
-            memory_manager.lock().unwrap().memory_slot_allocator(),
+            Arc::clone(memory_manager.lock().unwrap().memory_slot_allocator()),
             vm_migration::snapshot_from_id(snapshot, vfio_user_name.as_str()),
         )
         .map_err(DeviceManagerError::VfioUserCreate)?;
 
-        let memory = self.memory_manager.lock().unwrap().guest_memory();
-        let vfio_user_mapping = Arc::new(VfioUserDmaMapping::new(client, Arc::new(memory)));
+        let memory = Arc::new(memory_manager.lock().unwrap().guest_memory());
+        let mapping = Arc::new(VfioUserDmaMapping::new(client, Arc::clone(&memory)));
+        let notifier = Arc::downgrade(&mapping);
+        let vfio_user_mapping: Arc<dyn ExternalDmaMapping> = mapping;
         for virtio_mem_device in self.virtio_mem_devices.iter() {
             virtio_mem_device
                 .lock()
                 .unwrap()
                 .add_dma_mapping_handler(
                     VirtioMemMappingSource::Device(pci_device_bdf.into()),
-                    Arc::clone(&vfio_user_mapping) as Arc<dyn ExternalDmaMapping>,
+                    &vfio_user_mapping,
                 )
                 .map_err(DeviceManagerError::AddDmaMappingHandlerVirtioMem)?;
         }
 
-        for zone in self.memory_manager.lock().unwrap().memory_zones().values() {
-            for region in zone.regions() {
-                vfio_user_pci_device
-                    .dma_map(region)
-                    .map_err(DeviceManagerError::VfioUserDmaMap)?;
+        {
+            let mm = memory_manager.lock().unwrap();
+            for zone in mm.memory_zones().values() {
+                for region in zone.regions() {
+                    if region.file_offset().is_some() {
+                        let gpa = region.start_addr().raw_value();
+                        vfio_user_mapping
+                            .map(gpa, gpa, region.len())
+                            .map_err(DeviceManagerError::VfioUserDmaMap)?;
+                    }
+                }
             }
+            memory.add_notifier(notifier);
         }
 
         let vfio_user_pci_device = Arc::new(Mutex::new(vfio_user_pci_device));
@@ -4857,7 +5096,10 @@ impl DeviceManager {
         // Update the device tree with correct resource information.
         node.resources = new_resources;
         node.pci_bdf = Some(pci_device_bdf);
-        node.pci_device_handle = Some(PciDeviceHandle::VfioUser(Arc::clone(&vfio_user_pci_device)));
+        node.pci_device_handle = Some(PciDeviceHandle::VfioUser {
+            device: Arc::clone(&vfio_user_pci_device),
+            dma_mapping: vfio_user_mapping,
+        });
 
         self.device_tree
             .lock()
@@ -4883,12 +5125,19 @@ impl DeviceManager {
         &mut self,
         snapshot: Option<&Snapshot>,
     ) -> DeviceManagerResult<Vec<PciBdf>> {
-        let mut user_devices = self.config.lock().unwrap().user_devices.take();
+        let mut user_devices = take(&mut self.config.lock().unwrap().user_devices);
 
-        if let Some(device_list_cfg) = &mut user_devices {
-            for device_cfg in device_list_cfg.iter_mut() {
-                let (_device_id, _id) = self.add_vfio_user_device(device_cfg, snapshot)?;
+        for device_cfg in user_devices.iter_mut() {
+            if snapshot.is_some()
+                && !self
+                    .device_tree
+                    .lock()
+                    .unwrap()
+                    .has_pci_device(&device_cfg.pci_common)
+            {
+                continue;
             }
+            let (_device_id, _id) = self.add_vfio_user_device(device_cfg, snapshot)?;
         }
 
         // Update the list of devices
@@ -4972,21 +5221,9 @@ impl DeviceManager {
                         .unwrap()
                         .add_dma_mapping_handler(
                             VirtioMemMappingSource::Device(pci_device_bdf.into()),
-                            Arc::clone(dma_handler),
+                            dma_handler,
                         )
                         .map_err(DeviceManagerError::AddDmaMappingHandlerVirtioMem)?;
-                }
-
-                // Do not register virtio-mem regions, as they are handled directly by
-                // virtio-mem devices.
-                for zone in self.memory_manager.lock().unwrap().memory_zones().values() {
-                    for region in zone.regions() {
-                        let gpa = region.start_addr().0;
-                        let size = region.len();
-                        dma_handler
-                            .map(gpa, gpa, size)
-                            .map_err(DeviceManagerError::VirtioDmaMap)?;
-                    }
                 }
             }
         }
@@ -5030,7 +5267,7 @@ impl DeviceManager {
             self.address_manager
                 .vm
                 .register_ioevent(event, &io_addr, None)
-                .map_err(|e| DeviceManagerError::RegisterIoevent(e.into()))?;
+                .map_err(DeviceManagerError::RegisterIoevent)?;
         }
 
         // Update the device tree with correct resource information.
@@ -5118,15 +5355,11 @@ impl DeviceManager {
         )?;
         let snapshot = snapshot_from_id(snapshot, id.as_str());
 
-        let ivshmem_ops = Arc::new(Mutex::new(IvshmemHandler {
-            memory_manager: Arc::clone(&self.memory_manager),
-        }));
         let ivshmem_device = Arc::new(Mutex::new(
             devices::IvshmemDevice::new(
                 id.clone(),
                 pci_device_bdf,
                 ivshmem_cfg.size as u64,
-                Arc::clone(&ivshmem_ops) as Arc<Mutex<dyn IvshmemOps>>,
                 snapshot,
             )
             .map_err(DeviceManagerError::IvshmemCreate)?,
@@ -5142,12 +5375,34 @@ impl DeviceManager {
             .find(|bar| bar.idx() == IVSHMEM_DATA_BAR_IDX)
             .unwrap()
             .addr();
-        let (region, mapping) = ivshmem_ops
-            .lock()
-            .unwrap()
-            .map_ram_region(start_addr, ivshmem_cfg.size, Some(ivshmem_cfg.path.clone()))
-            .map_err(DeviceManagerError::IvshmemCreate)?;
-        ivshmem_device.lock().unwrap().set_region(region, mapping);
+        let mapping = MemoryManager::create_ram_region_raw(
+            &Some(ivshmem_cfg.path.clone()),
+            0,
+            ivshmem_cfg.size,
+            false,
+            true,
+            false,
+            None,
+            None,
+            None,
+            false,
+        )
+        .map_err(DeviceManagerError::MemoryManager)?;
+        let region = GuestRegion::from_mmap(
+            mapping,
+            GuestAddress(start_addr),
+            Arc::clone(&self.address_manager.vm),
+            Arc::clone(self.memory_manager.lock().unwrap().memory_slot_allocator()),
+            false,
+            false,
+            false,
+            hypervisor::MemoryVisibility::Shared,
+        )
+        .map_err(DeviceManagerError::RegisterGuestRegion)?;
+        region
+            .register()
+            .map_err(DeviceManagerError::RegisterGuestRegion)?;
+        ivshmem_device.lock().unwrap().set_region(region);
 
         let mut node = device_node!(id, ivshmem_device);
         node.resources = new_resources;
@@ -5176,21 +5431,17 @@ impl DeviceManager {
 
         let config = self.config.lock().unwrap();
 
-        if let Some(devices) = &config.devices {
-            for device_cfg in devices {
-                if let Some(device_id) = device_cfg.pci_common.pci_device_id {
-                    self.pci_segments[device_cfg.pci_common.pci_segment as usize]
-                        .reserve_device_id(device_id)?;
-                }
+        for device_cfg in &config.devices {
+            if let Some(device_id) = device_cfg.pci_common.pci_device_id {
+                self.pci_segments[device_cfg.pci_common.pci_segment as usize]
+                    .reserve_device_id(device_id)?;
             }
         }
 
-        if let Some(user_devices) = &config.user_devices {
-            for device_cfg in user_devices {
-                if let Some(device_id) = device_cfg.pci_common.pci_device_id {
-                    self.pci_segments[device_cfg.pci_common.pci_segment as usize]
-                        .reserve_device_id(device_id)?;
-                }
+        for device_cfg in &config.user_devices {
+            if let Some(device_id) = device_cfg.pci_common.pci_device_id {
+                self.pci_segments[device_cfg.pci_common.pci_segment as usize]
+                    .reserve_device_id(device_id)?;
             }
         }
 
@@ -5283,64 +5534,6 @@ impl DeviceManager {
         self.cmdline_additions.as_slice()
     }
 
-    pub fn update_memory(&self, new_region: &Arc<GuestRegionMmap>) -> DeviceManagerResult<()> {
-        for handle in self.virtio_devices.iter() {
-            handle
-                .virtio_device
-                .lock()
-                .unwrap()
-                .add_memory_region(new_region)
-                .map_err(DeviceManagerError::UpdateMemoryForVirtioDevice)?;
-
-            if let Some(dma_handler) = &handle.dma_handler
-                && !handle.pci_common.iommu.attached()
-            {
-                let gpa = new_region.start_addr().0;
-                let size = new_region.len();
-                dma_handler
-                    .map(gpa, gpa, size)
-                    .map_err(DeviceManagerError::VirtioDmaMap)?;
-            }
-        }
-
-        // Take care of updating the memory for VFIO PCI devices.
-        if let Some(vfio_ops) = &self.vfio_ops {
-            // vfio_dma_map is unsound and ought to be marked as unsafe
-            #[allow(unused_unsafe)]
-            // SAFETY: GuestMemoryMmap guarantees that region points
-            // to len bytes of valid memory starting at as_ptr()
-            // that will only be freed with munmap().
-            unsafe {
-                vfio_ops.vfio_dma_map(
-                    new_region.start_addr().raw_value(),
-                    new_region.len() as usize,
-                    new_region.as_ptr(),
-                )
-            }
-            .map_err(DeviceManagerError::UpdateMemoryForVfioPciDevice)?;
-        }
-
-        // Take care of updating the memory for vfio-user devices.
-        {
-            let device_tree = self.device_tree.lock().unwrap();
-            for pci_device_node in device_tree.pci_devices() {
-                if let PciDeviceHandle::VfioUser(vfio_user_pci_device) = pci_device_node
-                    .pci_device_handle
-                    .as_ref()
-                    .ok_or(DeviceManagerError::MissingPciDevice)?
-                {
-                    vfio_user_pci_device
-                        .lock()
-                        .unwrap()
-                        .dma_map(new_region)
-                        .map_err(DeviceManagerError::UpdateMemoryForVfioUserPciDevice)?;
-                }
-            }
-        }
-
-        Ok(())
-    }
-
     pub fn activate_virtio_devices(&self) -> DeviceManagerResult<()> {
         for activator in self.pending_activations.lock().unwrap().drain(..) {
             // Failures are logged and signalled to the guest via
@@ -5397,8 +5590,13 @@ impl DeviceManager {
         // Reject duplicate socket up-front: libvfio-user servers accept a
         // single client, so a second Client::new() on the same socket blocks
         // indefinitely in the handshake recvmsg() and hangs the VMM thread.
-        if let Some(existing) = &self.config.lock().unwrap().user_devices
-            && existing.iter().any(|d| d.socket == device_cfg.socket)
+        if self
+            .config
+            .lock()
+            .unwrap()
+            .user_devices
+            .iter()
+            .any(|d| d.socket == device_cfg.socket)
         {
             return Err(DeviceManagerError::UserDeviceSocketInUse(
                 device_cfg.socket.clone(),
@@ -5428,26 +5626,16 @@ impl DeviceManager {
         // In case the 'id' refers to a virtio device, we must find the PCI
         // node by looking at the parent.
         let device_tree = self.device_tree.lock().unwrap();
-        let node = device_tree
-            .get(id)
-            .ok_or_else(|| DeviceManagerError::UnknownDeviceId(id.to_string()))?;
-
-        // Release advisory locks by dropping all references.
-        // Linux automatically releases all locks of that file if the last open FD is closed.
-        {
-            let maybe_block_device_index = self
-                .block_devices
-                .iter()
-                .enumerate()
-                .find(|(_, dev)| {
-                    let dev = dev.lock().unwrap();
-                    dev.id() == id
-                })
-                .map(|(i, _)| i);
-            if let Some(index) = maybe_block_device_index {
-                let _ = self.block_devices.swap_remove(index);
+        let Some(node) = device_tree.get(id) else {
+            if !self.config.lock().unwrap().remove_device(id) {
+                return Err(DeviceManagerError::UnknownDeviceId(id.to_string()));
             }
-        }
+            // Release advisory locks by dropping all references.
+            // Linux automatically releases all locks of that file if the last open FD is closed.
+            self.block_devices
+                .retain(|dev| dev.lock().unwrap().id() != id);
+            return Ok(());
+        };
 
         let pci_device_node = if node.pci_bdf.is_some() && node.pci_device_handle.is_some() {
             node
@@ -5466,12 +5654,7 @@ impl DeviceManager {
             .ok_or(DeviceManagerError::MissingDeviceNodePciBdf)?;
         let pci_segment_id = pci_device_bdf.segment();
 
-        if !self.is_iommu_segment(pci_segment_id)
-            && self
-                .iommu_attached_devices
-                .as_ref()
-                .is_some_and(|(_, devices)| devices.contains(&pci_device_bdf))
-        {
+        if !self.is_iommu_device_removable(pci_device_bdf) {
             return Err(DeviceManagerError::InvalidIommuRemove(pci_device_bdf));
         }
 
@@ -5480,81 +5663,22 @@ impl DeviceManager {
             .as_ref()
             .ok_or(DeviceManagerError::MissingPciDevice)?;
         if let PciDeviceHandle::Virtio(virtio_pci_device) = pci_device_handle {
-            let device_type = VirtioDeviceType::from(
-                virtio_pci_device
-                    .lock()
-                    .unwrap()
+            let virtio_pci_device = virtio_pci_device.lock().unwrap();
+            if !virtio_pci_device.is_removable() {
+                let device_type = virtio_pci_device
                     .virtio_device()
                     .lock()
                     .unwrap()
-                    .device_type(),
-            );
-            // When the device is added, we close all file descriptors
-            // opened externally for this device. This allows management
-            // software to properly clean up resources, e.g., libvirt can clean
-            // up tap devices.
-            //
-            // TODO: once we allow externally opened FDs for other devices as well,
-            // we should create a descriptive abstraction/function for this
-            // functionality.
-            match device_type {
-                VirtioDeviceType::Net => {
-                    let mut config = self.config.lock().unwrap();
-                    if let Some(fds) = config
-                        .net
-                        .as_deref_mut()
-                        .and_then(|nets| {
-                            nets.iter_mut()
-                                .find(|net| net.pci_common.id.as_deref() == Some(id))
-                        })
-                        .map(|net_dev_cfg| net_dev_cfg.fds.take().unwrap_or_default())
-                    {
-                        debug!(
-                            "Closing preserved FDs from virtio-net device: id={id}, fds={fds:?}"
-                        );
-                        for fd in fds {
-                            config.preserved_fds.as_mut().unwrap().remove(&fd);
-                            // SAFETY: We are closing the only remaining instance of this FD.
-                            unsafe {
-                                libc::close(fd);
-                            }
-                        }
-                    }
-                }
-                VirtioDeviceType::Block
-                | VirtioDeviceType::Pmem
-                | VirtioDeviceType::Fs
-                | VirtioDeviceType::Vsock => {}
-                _ => return Err(DeviceManagerError::RemovalNotAllowed(device_type)),
-            }
-        } else if matches!(pci_device_handle, PciDeviceHandle::Vfio(_)) {
-            // Cleanup externally-provided VFIO cdev FDs: remove the preserved
-            // original from VmConfig and close it.
-            let mut config = self.config.lock().unwrap();
-            if let Some(fd) = config
-                .devices
-                .as_deref_mut()
-                .and_then(|devices| {
-                    devices
-                        .iter_mut()
-                        .find(|d| d.pci_common.id.as_deref() == Some(id))
-                })
-                .and_then(|device_cfg| device_cfg.fd.take())
-            {
-                debug!("Closing preserved FD from VFIO device: id={id}, fd={fd}");
-                let fd_removed = config.preserved_fds.as_mut().unwrap().remove(&fd);
-                assert!(
-                    fd_removed,
-                    "FD {fd} for device id={id} was not in preserved_fds"
-                );
-                // SAFETY: We are closing the only remaining instance of this FD.
-                unsafe {
-                    libc::close(fd);
-                }
+                    .device_type();
+                return Err(DeviceManagerError::RemovalNotAllowed(device_type.into()));
             }
         }
 
         self.config.lock().unwrap().remove_device(id);
+        // Release advisory locks by dropping all references.
+        // Linux automatically releases all locks of that file if the last open FD is closed.
+        self.block_devices
+            .retain(|dev| dev.lock().unwrap().id() != id);
 
         // Update the PCID bitmap
         self.pci_segments[pci_segment_id as usize].pci_devices_down |= 1 << pci_device_bdf.device();
@@ -5568,28 +5692,18 @@ impl DeviceManager {
         // Convert the device ID into the corresponding b/d/f.
         let pci_device_bdf = PciBdf::new(pci_segment_id, 0, device_id, 0);
 
-        if !self.is_iommu_segment(pci_segment_id)
-            && self
-                .iommu_attached_devices
-                .as_ref()
-                .is_some_and(|(_, devices)| devices.contains(&pci_device_bdf))
-        {
+        if !self.is_iommu_device_removable(pci_device_bdf) {
             return Err(DeviceManagerError::InvalidIommuRemove(pci_device_bdf));
         }
 
-        // Give the PCI device ID back to the PCI bus.
-        self.pci_segments[pci_segment_id as usize]
-            .pci_bus
-            .lock()
-            .unwrap()
-            .free_device_id(device_id)
-            .map_err(DeviceManagerError::FreePciDeviceId)?;
-
         let (pci_device_handle, id, pci_bar_resources) = {
-            // Remove the device from the device tree along with its children.
-            let mut device_tree = self.device_tree.lock().unwrap();
+            // Clone the node so a failed bus removal leaves it in the device tree.
+            let device_tree = self.device_tree.lock().unwrap();
             let pci_device_node = device_tree
-                .remove_node_by_pci_bdf(pci_device_bdf)
+                .pci_devices()
+                .into_iter()
+                .find(|node| node.pci_bdf == Some(pci_device_bdf))
+                .cloned()
                 .ok_or(DeviceManagerError::MissingPciDevice)?;
 
             // For VFIO and vfio-user the PCI device id is the id.
@@ -5607,10 +5721,6 @@ impl DeviceManager {
                     id.clone_from(child_id);
                 }
             }
-            for child in pci_device_node.children.iter() {
-                device_tree.remove(child);
-            }
-
             (pci_device_handle, id, pci_device_node.resources)
         };
 
@@ -5621,197 +5731,206 @@ impl DeviceManager {
             iommu_attached = true;
         }
 
-        #[cfg(all(feature = "kvm", feature = "sev_snp", feature = "fw_cfg"))]
-        let mut removed_shared_vfio_device = false;
-
-        let (pci_device, bus_device, virtio_device, remove_dma_handler) = match pci_device_handle {
-            // The container-wide VirtioMemMappingSource::Container mapping is
-            // shared across VFIO devices, so it is not removed per-device here.
-            // It goes away when cleanup_vfio_ops drops the container after the
-            // last shared VFIO device is removed.
-            PciDeviceHandle::Vfio(vfio_pci_device) => {
-                #[cfg(all(feature = "kvm", feature = "sev_snp", feature = "fw_cfg"))]
-                {
-                    removed_shared_vfio_device = !vfio_pci_device.lock().unwrap().iommu_attached();
-                }
-
-                // Remove this device's MMIO regions from the DeviceManager's
-                // mmio_regions list. We match on UserMemoryRegion slot numbers
-                // rather than MmioRegion start addresses because move_bar()
-                // updates the device's region addresses but not the
-                // DeviceManager's cloned copies.
-                let device_regions = vfio_pci_device.lock().unwrap().mmio_regions();
-                let mut mmio_regions = self.mmio_regions.lock().unwrap();
-                for device_region in &device_regions {
-                    mmio_regions.retain(|x| !x.has_matching_slots(device_region));
-                }
-
-                (
-                    Arc::clone(&vfio_pci_device) as Arc<Mutex<dyn PciDevice>>,
-                    Arc::clone(&vfio_pci_device) as Arc<dyn BusDeviceSync>,
-                    None as Option<Arc<Mutex<dyn virtio_devices::VirtioDevice>>>,
-                    false,
-                )
-            }
-            PciDeviceHandle::Virtio(virtio_pci_device) => {
-                let dev = virtio_pci_device.lock().unwrap();
-                let config_bar_idx = VIRTIO_CONFIG_BAR_INDEX;
-                let bar_addr = pci_bar_resources.iter().find_map(|r| match r {
-                    Resource::PciBar { index, base, .. } if *index == config_bar_idx => Some(*base),
-                    _ => None,
-                });
-                if let Some(bar_addr) = bar_addr {
-                    for (event, addr) in dev.ioeventfds(bar_addr) {
-                        let io_addr = IoEventAddress::Mmio(addr);
-                        self.address_manager
-                            .vm
-                            .unregister_ioevent(event, &io_addr)
-                            .map_err(|e| DeviceManagerError::UnRegisterIoevent(e.into()))?;
-                    }
-                }
-
-                if let Some(dma_handler) = dev.dma_handler()
-                    && !iommu_attached
-                {
-                    for zone in self.memory_manager.lock().unwrap().memory_zones().values() {
-                        for region in zone.regions() {
-                            let iova = region.start_addr().0;
-                            let size = region.len();
-                            dma_handler
-                                .unmap(iova, size)
-                                .map_err(DeviceManagerError::VirtioDmaUnmap)?;
+        // Release local device references before removing the node that owns
+        // their DMA handler.
+        {
+            let (pci_device, bus_device, virtio_device, remove_dma_handler) =
+                match pci_device_handle {
+                    PciDeviceHandle::Vfio {
+                        device: vfio_pci_device,
+                        ..
+                    } => {
+                        // Remove this device's MMIO regions from the DeviceManager's
+                        // mmio_regions list. The shared backing identifies each BAR
+                        // even when its guest address changes.
+                        let device_regions = vfio_pci_device.lock().unwrap().mmio_regions();
+                        let mut mmio_regions = self.mmio_regions.lock().unwrap();
+                        for device_region in &device_regions {
+                            mmio_regions.retain(|x| !x.has_matching_mappings(device_region));
                         }
-                    }
-                }
 
-                (
-                    Arc::clone(&virtio_pci_device) as Arc<Mutex<dyn PciDevice>>,
-                    Arc::clone(&virtio_pci_device) as Arc<dyn BusDeviceSync>,
-                    Some(dev.virtio_device()),
-                    dev.dma_handler().is_some() && !iommu_attached,
-                )
-            }
-            PciDeviceHandle::VfioUser(vfio_user_pci_device) => {
-                let mut dev = vfio_user_pci_device.lock().unwrap();
-                for zone in self.memory_manager.lock().unwrap().memory_zones().values() {
-                    for region in zone.regions() {
-                        // On error, log, but continue so the loop below removing the mapping from
-                        // the devices runs.
-                        if let Err(e) = dev.dma_unmap(region) {
-                            warn!("vfio-user dma_unmap failed during eject: {e}");
+                        (
+                            Arc::clone(&vfio_pci_device) as Arc<Mutex<dyn PciDevice>>,
+                            Arc::clone(&vfio_pci_device) as Arc<dyn BusDeviceSync>,
+                            None as Option<Arc<Mutex<dyn virtio_devices::VirtioDevice>>>,
+                            false,
+                        )
+                    }
+                    PciDeviceHandle::Virtio(virtio_pci_device) => {
+                        let dev = virtio_pci_device.lock().unwrap();
+                        if !dev.is_removable() {
+                            let device_type = dev.virtio_device().lock().unwrap().device_type();
+                            return Err(DeviceManagerError::RemovalNotAllowed(device_type.into()));
                         }
+                        let config_bar_idx = VIRTIO_CONFIG_BAR_INDEX;
+                        let bar_addr = pci_bar_resources.iter().find_map(|r| match r {
+                            Resource::PciBar { index, base, .. } if *index == config_bar_idx => {
+                                Some(*base)
+                            }
+                            _ => None,
+                        });
+                        if let Some(bar_addr) = bar_addr {
+                            for (event, addr) in dev.ioeventfds(bar_addr) {
+                                let io_addr = IoEventAddress::Mmio(addr);
+                                self.address_manager
+                                    .vm
+                                    .unregister_ioevent(event, &io_addr)
+                                    .map_err(DeviceManagerError::UnRegisterIoevent)?;
+                            }
+                        }
+
+                        if let Some(dma_handler) = dev.dma_handler()
+                            && !iommu_attached
+                        {
+                            for zone in self.memory_manager.lock().unwrap().memory_zones().values()
+                            {
+                                for region in zone.regions() {
+                                    let iova = region.start_addr().0;
+                                    let size = region.len();
+                                    dma_handler
+                                        .unmap(iova, size)
+                                        .map_err(DeviceManagerError::VirtioDmaUnmap)?;
+                                }
+                            }
+                        }
+
+                        (
+                            Arc::clone(&virtio_pci_device) as Arc<Mutex<dyn PciDevice>>,
+                            Arc::clone(&virtio_pci_device) as Arc<dyn BusDeviceSync>,
+                            Some(dev.virtio_device()),
+                            dev.dma_handler().is_some() && !iommu_attached,
+                        )
                     }
-                }
+                    PciDeviceHandle::VfioUser {
+                        device: vfio_user_pci_device,
+                        dma_mapping,
+                    } => {
+                        for zone in self.memory_manager.lock().unwrap().memory_zones().values() {
+                            for region in zone.regions() {
+                                if region.file_offset().is_none() {
+                                    continue;
+                                }
+                                // On error, log, but continue so the loop below removing the mapping from
+                                // the devices runs.
+                                if let Err(e) =
+                                    dma_mapping.unmap(region.start_addr().raw_value(), region.len())
+                                {
+                                    warn!(
+                                        "vfio-user dma_unmap failed during eject: {}",
+                                        flatten_error_chain_to_string(&e)
+                                    );
+                                }
+                            }
+                        }
 
-                (
-                    Arc::clone(&vfio_user_pci_device) as Arc<Mutex<dyn PciDevice>>,
-                    Arc::clone(&vfio_user_pci_device) as Arc<dyn BusDeviceSync>,
-                    None as Option<Arc<Mutex<dyn virtio_devices::VirtioDevice>>>,
-                    true,
-                )
-            }
-        };
+                        (
+                            Arc::clone(&vfio_user_pci_device) as Arc<Mutex<dyn PciDevice>>,
+                            Arc::clone(&vfio_user_pci_device) as Arc<dyn BusDeviceSync>,
+                            None as Option<Arc<Mutex<dyn virtio_devices::VirtioDevice>>>,
+                            true,
+                        )
+                    }
+                };
 
-        if let Some(iommu) = &self.iommu_device {
-            iommu
-                .lock()
-                .unwrap()
-                .remove_external_mapping(pci_device_bdf.into());
-        }
-
-        self.msi_interrupt_manager
-            .unregister_remapping(pci_device_bdf.into());
-
-        if remove_dma_handler {
-            for virtio_mem_device in self.virtio_mem_devices.iter() {
-                let source = VirtioMemMappingSource::Device(pci_device_bdf.into());
-                virtio_mem_device
+            if let Some(iommu) = &self.iommu_device {
+                iommu
                     .lock()
                     .unwrap()
-                    .remove_dma_mapping_handler(&source)
-                    .map_err(DeviceManagerError::RemoveDmaMappingHandlerVirtioMem)?;
+                    .remove_external_mapping(pci_device_bdf.into());
+            }
+
+            self.msi_interrupt_manager
+                .unregister_remapping(pci_device_bdf.into());
+
+            if remove_dma_handler {
+                for virtio_mem_device in self.virtio_mem_devices.iter() {
+                    let source = VirtioMemMappingSource::Device(pci_device_bdf.into());
+                    virtio_mem_device
+                        .lock()
+                        .unwrap()
+                        .remove_dma_mapping_handler(&source)
+                        .map_err(DeviceManagerError::RemoveDmaMappingHandlerVirtioMem)?;
+                }
+            }
+
+            // Free the allocated BARs
+            pci_device
+                .lock()
+                .unwrap()
+                .free_bars(
+                    &mut self.address_manager.allocator.lock().unwrap(),
+                    &mut self.pci_segments[pci_segment_id as usize]
+                        .mem32_allocator
+                        .lock()
+                        .unwrap(),
+                    &mut self.pci_segments[pci_segment_id as usize]
+                        .mem64_allocator
+                        .lock()
+                        .unwrap(),
+                )
+                .map_err(DeviceManagerError::FreePciBars)?;
+
+            // Remove the device from the PCI bus
+            self.pci_segments[pci_segment_id as usize]
+                .pci_bus
+                .lock()
+                .unwrap()
+                .remove_by_device(&pci_device)
+                .map_err(DeviceManagerError::RemoveDeviceFromPciBus)?;
+
+            #[cfg(target_arch = "x86_64")]
+            // Remove the device from the IO bus
+            self.io_bus()
+                .remove_by_device(bus_device.as_ref())
+                .map_err(DeviceManagerError::RemoveDeviceFromIoBus)?;
+
+            // Remove the device from the MMIO bus
+            self.mmio_bus()
+                .remove_by_device(bus_device.as_ref())
+                .map_err(DeviceManagerError::RemoveDeviceFromMmioBus)?;
+
+            // Remove the device from the list of BusDevice held by the
+            // DeviceManager.
+            self.bus_devices
+                .retain(|dev| !Arc::ptr_eq(dev, &bus_device));
+
+            // Shutdown and remove the underlying virtio-device if present
+            if let Some(virtio_device) = virtio_device {
+                virtio_device.lock().unwrap().shutdown();
+
+                self.virtio_devices
+                    .retain(|handler| !Arc::ptr_eq(&handler.virtio_device, &virtio_device));
+
+                // Drop any extra arcs that are kept for memory devices.
+                if let Some(balloon) = &self.balloon {
+                    let balloon_dyn =
+                        Arc::clone(balloon) as Arc<Mutex<dyn virtio_devices::VirtioDevice>>;
+                    if Arc::ptr_eq(&balloon_dyn, &virtio_device) {
+                        self.balloon = None;
+                    }
+                }
+                self.virtio_mem_devices.retain(|mem| {
+                    let mem_dyn = Arc::clone(mem) as Arc<Mutex<dyn virtio_devices::VirtioDevice>>;
+                    !Arc::ptr_eq(&mem_dyn, &virtio_device)
+                });
             }
         }
 
-        // Free the allocated BARs
-        pci_device
-            .lock()
-            .unwrap()
-            .free_bars(
-                &mut self.address_manager.allocator.lock().unwrap(),
-                &mut self.pci_segments[pci_segment_id as usize]
-                    .mem32_allocator
-                    .lock()
-                    .unwrap(),
-                &mut self.pci_segments[pci_segment_id as usize]
-                    .mem64_allocator
-                    .lock()
-                    .unwrap(),
-            )
-            .map_err(DeviceManagerError::FreePciBars)?;
-
-        // Remove the device from the PCI bus
+        // Give the PCI device ID back to the PCI bus.
         self.pci_segments[pci_segment_id as usize]
             .pci_bus
             .lock()
             .unwrap()
-            .remove_by_device(&pci_device)
-            .map_err(DeviceManagerError::RemoveDeviceFromPciBus)?;
+            .free_device_id(device_id)
+            .map_err(DeviceManagerError::FreePciDeviceId)?;
 
-        #[cfg(target_arch = "x86_64")]
-        // Remove the device from the IO bus
-        self.io_bus()
-            .remove_by_device(bus_device.as_ref())
-            .map_err(DeviceManagerError::RemoveDeviceFromIoBus)?;
-
-        // Remove the device from the MMIO bus
-        self.mmio_bus()
-            .remove_by_device(bus_device.as_ref())
-            .map_err(DeviceManagerError::RemoveDeviceFromMmioBus)?;
-
-        // Remove the device from the list of BusDevice held by the
-        // DeviceManager.
-        self.bus_devices
-            .retain(|dev| !Arc::ptr_eq(dev, &bus_device));
-
-        // Shutdown and remove the underlying virtio-device if present
-        if let Some(virtio_device) = virtio_device {
-            for mapping in virtio_device.lock().unwrap().userspace_mappings() {
-                // SAFETY: userspace_mappings only has valid mappings.
-                // TODO: do not rely on the correctness of all the code in this file
-                // for this to hold.
-                unsafe {
-                    self.memory_manager
-                        .lock()
-                        .unwrap()
-                        .remove_userspace_mapping(
-                            mapping.addr.raw_value(),
-                            mapping.mapping.size(),
-                            mapping.mapping.as_ptr().cast(),
-                            mapping.mergeable,
-                            mapping.mem_slot,
-                        )
-                        .map_err(DeviceManagerError::MemoryManager)
-                }?;
-            }
-
-            virtio_device.lock().unwrap().shutdown();
-
-            self.virtio_devices
-                .retain(|handler| !Arc::ptr_eq(&handler.virtio_device, &virtio_device));
-
-            // Drop any extra arcs that are kept for memory devices.
-            if let Some(balloon) = &self.balloon {
-                let balloon_dyn =
-                    Arc::clone(balloon) as Arc<Mutex<dyn virtio_devices::VirtioDevice>>;
-                if Arc::ptr_eq(&balloon_dyn, &virtio_device) {
-                    self.balloon = None;
+        {
+            let mut device_tree = self.device_tree.lock().unwrap();
+            if let Some(node) = device_tree.remove_node_by_pci_bdf(pci_device_bdf) {
+                for child in &node.children {
+                    device_tree.remove(child);
                 }
             }
-            self.virtio_mem_devices.retain(|mem| {
-                let mem_dyn = Arc::clone(mem) as Arc<Mutex<dyn virtio_devices::VirtioDevice>>;
-                !Arc::ptr_eq(&mem_dyn, &virtio_device)
-            });
         }
 
         event!(
@@ -5823,19 +5942,6 @@ impl DeviceManager {
             pci_device_bdf.to_string()
         );
 
-        // At this point, the device has been removed from all the list and
-        // buses where it was stored. At the end of this function, after
-        // any_device, bus_device and pci_device are released, the actual
-        // device will be dropped.
-
-        #[cfg(all(feature = "kvm", feature = "sev_snp", feature = "fw_cfg"))]
-        if removed_shared_vfio_device {
-            if self.shared_vfio_devices == 0 {
-                error!("shared VFIO device count underflow on eject, falling to 0");
-            }
-            self.shared_vfio_devices = self.shared_vfio_devices.saturating_sub(1);
-        }
-
         Ok(())
     }
 
@@ -5843,9 +5949,6 @@ impl DeviceManager {
         &mut self,
         handle: MetaVirtioDevice,
     ) -> DeviceManagerResult<PciDeviceInfo> {
-        // Add the virtio device to the device manager list. This is important
-        // as the list is used to notify virtio devices about memory updates
-        // for instance.
         self.virtio_devices.push(handle.clone());
 
         let mapping: Option<Arc<IommuMapping>> = if handle.pci_common.iommu.attached() {
@@ -5855,22 +5958,37 @@ impl DeviceManager {
         };
 
         let id = handle.id().to_owned();
-        let bdf = self.add_virtio_pci_device(
-            handle.virtio_device,
-            &mapping,
-            &id,
-            handle.pci_common.pci_segment,
-            true,
-            handle.dma_handler,
-            handle.pci_common.pci_device_id,
-            None,
-        )?;
+        let bdf = self
+            .add_virtio_pci_device(
+                handle.virtio_device,
+                &mapping,
+                &id,
+                handle.pci_common.pci_segment,
+                true,
+                handle.dma_handler,
+                handle.pci_common.pci_device_id,
+                None,
+            )
+            .inspect_err(|_| {
+                self.virtio_devices.retain(|device| device.id() != id);
+                self.block_devices
+                    .retain(|device| device.lock().unwrap().id() != id);
+                self.device_tree.lock().unwrap().remove(&id);
+            })?;
 
         // Update the PCIU bitmap
         self.pci_segments[handle.pci_common.pci_segment as usize].pci_devices_up |=
             1 << bdf.device();
 
         Ok(PciDeviceInfo { id, bdf })
+    }
+
+    fn is_iommu_device_removable(&self, pci_device_bdf: PciBdf) -> bool {
+        self.is_iommu_segment(pci_device_bdf.segment())
+            || !self
+                .iommu_attached_devices
+                .as_ref()
+                .is_some_and(|(_, devices)| devices.contains(&pci_device_bdf))
     }
 
     fn is_iommu_segment(&self, pci_segment_id: u16) -> bool {
@@ -5880,12 +5998,7 @@ impl DeviceManager {
             .unwrap()
             .platform
             .as_ref()
-            .map(|pc| {
-                pc.iommu_segments
-                    .as_ref()
-                    .map(|v| v.contains(&pci_segment_id))
-                    .unwrap_or_default()
-            })
+            .map(|pc| pc.iommu_segments.contains(&pci_segment_id))
             .unwrap_or_default()
     }
 
@@ -5971,13 +6084,23 @@ impl DeviceManager {
         self.hotplug_virtio_pci_device(device)
     }
 
-    pub fn counters(&self) -> HashMap<String, HashMap<&'static str, Wrapping<u64>>> {
+    pub fn counters(&self) -> HashMap<String, HashMap<&'static str, serde_json::Value>> {
         let mut counters = HashMap::new();
 
         for handle in &self.virtio_devices {
             let virtio_device = handle.virtio_device.lock().unwrap();
             if let Some(device_counters) = virtio_device.counters() {
-                counters.insert(handle.id().to_owned(), device_counters.clone());
+                let mut device_counters: HashMap<_, _> = device_counters
+                    .into_iter()
+                    .map(|(name, value)| (name, serde_json::Value::from(value.0)))
+                    .collect();
+                device_counters.insert(
+                    "device_type",
+                    serde_json::Value::from(
+                        VirtioDeviceType::from(virtio_device.device_type()).to_string(),
+                    ),
+                );
+                counters.insert(handle.id().to_owned(), device_counters);
             }
         }
 
@@ -6099,7 +6222,7 @@ impl DeviceManager {
     pub fn smmuv3_acpi_infos(&self) -> Vec<Smmuv3AcpiInfo> {
         self.smmuv3s
             .values()
-            .map(Smmuv3Iommufd::acpi_info)
+            .map(|(smmu, _)| smmu.acpi_info())
             .collect()
     }
 
@@ -6121,28 +6244,6 @@ impl DeviceManager {
         &self.acpi_platform_addresses
     }
 
-    fn cleanup_vfio_ops(&mut self) {
-        // We need to release every other container reference before dropping
-        // `self.vfio_ops`, so its drop closes the container fd and unpins
-        // the shared pages.
-        #[cfg(all(feature = "kvm", feature = "sev_snp", feature = "fw_cfg"))]
-        if let Some(tracker) = &self.sev_snp_shared_page_tracker {
-            if self.vfio_ops.is_some() && self.shared_vfio_devices == 0 {
-                // Drop the tracker's handler. The tracker itself persists so a
-                // later VFIO attach replays the current shared set.
-                tracker.clear_dma_mapping_handler();
-                self.vfio_ops = None;
-            }
-            return;
-        }
-
-        // Drop the VfioOps instance when "Self" is the only reference.
-        if let Some(1) = self.vfio_ops.as_ref().map(Arc::strong_count) {
-            debug!("Drop VfioOps given no active VFIO devices.");
-            self.vfio_ops = None;
-        }
-    }
-
     #[cfg(all(feature = "kvm", feature = "sev_snp", feature = "fw_cfg"))]
     fn create_sev_snp_shared_page_tracker(
         address_manager: &Arc<AddressManager>,
@@ -6156,11 +6257,8 @@ impl DeviceManager {
         let sev_snp_config_enabled = {
             let config = config.lock().unwrap();
             config.is_sev_snp_enabled()
-                && config.platform.as_ref().is_some_and(|p| p.iommufd)
-                && config
-                    .user_devices
-                    .as_ref()
-                    .is_none_or(|devices| devices.is_empty())
+                && config.platform.as_ref().is_none_or(|p| p.iommufd)
+                && config.user_devices.is_empty()
         };
 
         if !sev_snp_config_enabled {
@@ -6182,85 +6280,6 @@ impl DeviceManager {
         );
 
         Some(tracker)
-    }
-}
-
-#[cfg(feature = "ivshmem")]
-struct IvshmemHandler {
-    memory_manager: Arc<Mutex<MemoryManager>>,
-}
-
-#[cfg(feature = "ivshmem")]
-impl IvshmemOps for IvshmemHandler {
-    fn map_ram_region(
-        &mut self,
-        start_addr: u64,
-        size: usize,
-        backing_file: Option<PathBuf>,
-    ) -> Result<(Arc<MmapRegion<AtomicBitmap>>, UserspaceMapping), IvshmemError> {
-        info!("Creating ivshmem mem region at 0x{start_addr:x}");
-
-        let region = MemoryManager::create_ram_region_raw(
-            &backing_file,
-            0,
-            size,
-            false,
-            true,
-            false,
-            None,
-            None,
-            None,
-            false,
-        )
-        .map_err(|e| IvshmemError::CreateUserMemoryRegion(e.into()))?;
-        let region = Arc::new(region);
-        let mapping = self.create_userspace_mapping(start_addr, Arc::clone(&region))?;
-        Ok((region, mapping))
-    }
-
-    fn create_userspace_mapping(
-        &mut self,
-        start_addr: u64,
-        region: Arc<MmapRegion<AtomicBitmap>>,
-    ) -> Result<UserspaceMapping, IvshmemError> {
-        let mem_slot = {
-            let mut manager = self.memory_manager.lock().unwrap();
-            // SAFETY: guaranteed by MmapRegion invariants
-            unsafe {
-                manager.create_userspace_mapping(
-                    start_addr,
-                    region.len(),
-                    region.as_ptr(),
-                    false,
-                    false,
-                    false,
-                    hypervisor::MemoryVisibility::Shared,
-                )
-            }
-        }
-        .map_err(|e| IvshmemError::CreateUserspaceMapping(e.into()))?;
-        Ok(UserspaceMapping {
-            mapping: region,
-            mem_slot,
-            addr: GuestAddress(start_addr),
-            mergeable: false,
-        })
-    }
-
-    fn unmap_ram_region(&mut self, mapping: UserspaceMapping) -> Result<(), IvshmemError> {
-        let mut manager = self.memory_manager.lock().unwrap();
-        // SAFETY: UserspaceMapping is valid due to other code being correct
-        unsafe {
-            manager.remove_userspace_mapping(
-                mapping.addr.raw_value(),
-                mapping.mapping.len(),
-                mapping.mapping.as_ptr(),
-                mapping.mergeable,
-                mapping.mem_slot,
-            )
-        }
-        .map_err(|e| IvshmemError::RemoveUserspaceMapping(e.into()))?;
-        Ok(())
     }
 }
 
@@ -6425,8 +6444,7 @@ impl Aml for DeviceManager {
         #[cfg(target_arch = "x86_64")]
         let serial_irq = 4;
         #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
-        let serial_irq = if self.config.lock().unwrap().serial.common.mode == ConsoleOutputMode::Off
-        {
+        let serial_irq = if self.config.lock().unwrap().serial.output == ConsoleOutput::Off {
             // If serial is turned off, add a fake device with invalid irq.
             31
         } else {
@@ -6436,7 +6454,7 @@ impl Aml for DeviceManager {
                 .unwrap()
                 .irq()
         };
-        if self.config.lock().unwrap().serial.common.mode != ConsoleOutputMode::Off {
+        if self.config.lock().unwrap().serial.output != ConsoleOutput::Off {
             aml::Device::new(
                 "_SB_.COM1".into(),
                 vec![
@@ -6560,6 +6578,13 @@ impl Pausable for DeviceManager {
                 }
             }
         }
+        let mut notification = AcpiNotificationFlags::MEMORY_DEVICES_CHANGED
+            | AcpiNotificationFlags::PCI_DEVICES_CHANGED;
+        if cfg!(target_arch = "x86_64") {
+            notification |= AcpiNotificationFlags::CPU_DEVICES_CHANGED;
+        }
+        self.notify_hotplug(notification)
+            .map_err(|e| MigratableError::Resume(e.into()))?;
         Ok(())
     }
 }
@@ -6571,6 +6596,14 @@ impl Snapshottable for DeviceManager {
 
     fn snapshot(&mut self) -> result::Result<Snapshot, MigratableError> {
         let mut snapshot = Snapshot::from_data(SnapshotData::new_from_state(&self.state())?);
+
+        // PciConfigIo refers back to the device tree through its bus and
+        // AddressManager, so adding it to the tree would create a cycle.
+        #[cfg(target_arch = "x86_64")]
+        if let Some(pci_config_io) = &self.pci_segments[0].pci_config_io {
+            let mut pci_config_io = pci_config_io.lock().unwrap();
+            snapshot.add_snapshot(pci_config_io.id(), pci_config_io.snapshot()?);
+        }
 
         // We aggregate all devices snapshots.
         for (_, device_node) in self.device_tree.lock().unwrap().iter() {
@@ -6693,9 +6726,6 @@ impl BusDevice for DeviceManager {
                     warn!("Unexpected B0EJ read width: {}", data.len());
                     return;
                 }
-                // Always return an empty bitmap since the eject is always
-                // taken care of right away during a write access.
-                data.fill(0);
             }
             PSEG_FIELD_OFFSET => {
                 if data.len() != PSEG_FIELD_SIZE {
@@ -6726,7 +6756,6 @@ impl BusDevice for DeviceManager {
                     if let Err(e) = self.eject_device(self.selected_segment as u16, slot_id as u8) {
                         error!("Failed ejecting device {slot_id}: {e:?}");
                     }
-                    self.cleanup_vfio_ops();
                     slot_bitmap &= !(1 << slot_id);
                 }
             }
@@ -6764,33 +6793,6 @@ impl Drop for DeviceManager {
         // See eject_device() for the device hot-unplug equivalent.
         self.mmio_regions.lock().unwrap().clear();
 
-        // Remove the VM Generation ID memory slot created in add_vmgenid_device.
-        #[cfg(not(target_arch = "riscv64"))]
-        if let Some(mapping) = self.vmgenid_mapping.take() {
-            // SAFETY: the mapping was installed in add_vmgenid_device and its
-            // region is still alive.
-            if let Err(e) = unsafe {
-                self.memory_manager
-                    .lock()
-                    .unwrap()
-                    .remove_userspace_mapping(
-                        mapping.addr.0,
-                        mapping.mapping.len(),
-                        mapping.mapping.as_ptr(),
-                        mapping.mergeable,
-                        mapping.mem_slot,
-                    )
-            } {
-                error!("Failed to remove VM Generation ID mapping: {e}");
-            }
-        }
-
-        // Wake up the DeviceManager threads (mainly virtio device workers),
-        // to avoid deadlock on waiting for paused/parked worker threads.
-        if let Err(e) = self.resume() {
-            error!("Error resuming DeviceManager: {e:?}");
-        }
-
         for handle in self.virtio_devices.drain(..) {
             handle.virtio_device.lock().unwrap().shutdown();
         }
@@ -6804,19 +6806,212 @@ impl Drop for DeviceManager {
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
+
+    #[cfg(all(feature = "kvm", target_arch = "x86_64"))]
+    fn check_pci_slot_aml(mut config: serde_json::Value, fixed_slots: &[&[u8]]) {
+        use vmm_sys_util::eventfd::EFD_NONBLOCK;
+
+        use crate::pci_segment::PciDevSlot;
+        use crate::vm::Vm;
+
+        let firmware = tempfile::NamedTempFile::new().unwrap();
+        firmware.as_file().set_len(0x200000).unwrap();
+        config["payload"] = serde_json::json!({"firmware": firmware.path()});
+        let vm = Vm::new(
+            Arc::new(Mutex::new(serde_json::from_value(config).unwrap())),
+            EventFd::new(EFD_NONBLOCK).unwrap(),
+            EventFd::new(EFD_NONBLOCK).unwrap(),
+            EventFd::new(EFD_NONBLOCK).unwrap(),
+            #[cfg(feature = "guest_debug")]
+            EventFd::new(EFD_NONBLOCK).unwrap(),
+            &SeccompAction::Allow,
+            hypervisor::new().unwrap(),
+            EventFd::new(EFD_NONBLOCK).unwrap(),
+            Some(ConsoleInfo {
+                console: ConsoleTransport::Null,
+                serial: ConsoleTransport::Null,
+                debug: ConsoleTransport::Off,
+            }),
+            None,
+            Arc::new(Mutex::new(None)),
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let manager = vm.device_manager().lock().unwrap();
+        assert_eq!(manager.pci_segments.len(), fixed_slots.len());
+        for (segment, fixed_slots) in manager.pci_segments.iter().zip(fixed_slots) {
+            let mut bytes = Vec::new();
+            segment.to_aml_bytes(&mut bytes);
+            let mut expected = Vec::new();
+            for device_id in 0..32 {
+                PciDevSlot {
+                    device_id,
+                    ejectable: !fixed_slots.contains(&device_id),
+                }
+                .to_aml_bytes(&mut expected);
+            }
+            assert!(
+                bytes.windows(expected.len()).any(|w| w == expected),
+                "Unexpected PCI slot AML on segment {}",
+                segment.id,
+            );
+        }
+    }
+
+    #[cfg(all(feature = "kvm", target_arch = "x86_64"))]
     #[test]
-    fn claim_reserved_keeps_bars_off_the_range() {
+    fn pci_slot_aml_device_removal_support() {
+        let disk = tempfile::NamedTempFile::new().unwrap();
+        disk.as_file().set_len(0x100000).unwrap();
+        check_pci_slot_aml(
+            serde_json::json!({
+                "memory": {"size": 0x8000000, "hotplug_size": 0x8000000, "hotplug_method": "VirtioMem"},
+                "platform": {"num_pci_segments": 3},
+                "console": {"mode": "Null", "pci_device_id": 1},
+                "rng": {"src": "/dev/urandom", "pci_segment": 1, "pci_device_id": 0},
+                "disks": [{"path": disk.path(), "image_type": "Raw", "pci_segment": 1, "pci_device_id": 5}],
+                "pvpanic": true,
+                "watchdog": true,
+                "rtc": {"pci_segment": 1, "pci_device_id": 7},
+                "balloon": {"size": 0, "pci_segment": 1, "pci_device_id": 8}
+            }),
+            // Segment 0: host bridge, console, virtio-mem, watchdog and pvpanic.
+            // Segment 1: RNG, RTC and balloon. The disk remains ejectable.
+            // Segment 2 has no host bridge and all slots are available.
+            &[&[0, 1, 2, 3, 4], &[0, 7, 8], &[]],
+        );
+    }
+
+    #[cfg(all(
+        feature = "kvm",
+        feature = "pvmemcontrol",
+        feature = "ivshmem",
+        target_arch = "x86_64"
+    ))]
+    #[test]
+    fn pci_slot_aml_pvmemcontrol_and_ivshmem() {
+        let memory = tempfile::NamedTempFile::new().unwrap();
+        memory.as_file().set_len(0x200000).unwrap();
+        check_pci_slot_aml(
+            serde_json::json!({
+                "memory": {"size": 0x8000000},
+                "platform": {"num_pci_segments": 2},
+                "console": {"mode": "Null", "pci_device_id": 1},
+                "rng": {"src": "/dev/urandom", "pci_segment": 1, "pci_device_id": 0},
+                "pvmemcontrol": {},
+                "ivshmem": {"path": memory.path(), "size": 0x200000, "pci_segment": 1, "pci_device_id": 7}
+            }),
+            &[&[0, 1, 2], &[0, 7]],
+        );
+    }
+
+    #[cfg(all(feature = "kvm", target_arch = "x86_64"))]
+    #[test]
+    fn pci_slot_aml_iommu_removal_restrictions() {
+        let disk = tempfile::NamedTempFile::new().unwrap();
+        disk.as_file().set_len(0x100000).unwrap();
+        check_pci_slot_aml(
+            serde_json::json!({
+                "memory": {"size": 0x8000000},
+                "platform": {"num_pci_segments": 3, "iommu_segments": [1]},
+                "console": {"mode": "Null", "pci_device_id": 1},
+                "rng": {"src": "/dev/urandom", "iommu": "Virtio", "pci_segment": 1, "pci_device_id": 0},
+                "disks": [
+                    {"path": disk.path(), "image_type": "Raw", "readonly": true, "iommu": "Virtio", "pci_device_id": 3},
+                    {"path": disk.path(), "image_type": "Raw", "readonly": true, "iommu": "Virtio", "pci_segment": 1, "pci_device_id": 5},
+                    {"path": disk.path(), "image_type": "Raw", "readonly": true, "pci_segment": 2, "pci_device_id": 0}
+                ]
+            }),
+            // The individually attached disk and the IOMMU itself are fixed.
+            // The disk on the IOMMU segment is removable, but its RNG is not.
+            // The disk on segment 2 is removable without an IOMMU.
+            &[&[0, 1, 2, 3], &[0], &[]],
+        );
+    }
+
+    #[test]
+    fn restore_preserves_pci_hotplug_flags() {
+        let allocator = Arc::new(Mutex::new(
+            AddressAllocator::new(GuestAddress(0x1000_0000), 0x1000_0000).unwrap(),
+        ));
+        let address_manager = Arc::new(AddressManager {
+            allocator: Arc::new(Mutex::new(
+                SystemAllocator::new(
+                    GuestAddress(0),
+                    0x10000,
+                    GuestAddress(0x2000_0000),
+                    0x1000_0000,
+                    #[cfg(target_arch = "x86_64")]
+                    &[vm_allocator::GsiApic::new(5, 19)],
+                    #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+                    arch::IRQ_BASE,
+                )
+                .unwrap(),
+            )),
+            io_bus: Arc::new(Bus::new()),
+            mmio_bus: Arc::new(Bus::new()),
+            vm: hypervisor::new()
+                .unwrap()
+                .create_vm(hypervisor::HypervisorVmConfig::default())
+                .unwrap(),
+            device_tree: Arc::new(Mutex::new(DeviceTree::new())),
+            pci_mmio32_allocators: Box::new([]),
+            pci_mmio64_allocators: Box::new([]),
+        });
+        let mut segment = PciSegment::new(
+            1,
+            0,
+            &address_manager,
+            Arc::clone(&allocator),
+            Arc::clone(&allocator),
+            &[],
+            &[0; 32],
+            None,
+        )
+        .unwrap();
+        assert_eq!(segment.pci_devices_up, 0);
+        assert_eq!(segment.pci_devices_down, 0);
+        segment.pci_devices_up = 1 << 2;
+        segment.pci_devices_down = 1 << 3;
+        let state = Snapshot::new_from_state(&segment.state())
+            .unwrap()
+            .to_state()
+            .unwrap();
+
+        let restored = PciSegment::new_default_segment(
+            &address_manager,
+            Arc::clone(&allocator),
+            allocator,
+            &[],
+            &[0; 32],
+            #[cfg(target_arch = "x86_64")]
+            None,
+            Some(state),
+        )
+        .unwrap();
+        assert_eq!(restored.pci_devices_up, 1 << 2);
+        assert_eq!(restored.pci_devices_down, 1 << 3);
+    }
+
+    #[test]
+    fn reserve_ranges_keeps_bars_off_the_ranges() {
         use vm_allocator::AddressAllocator;
         use vm_memory::GuestAddress;
 
-        use super::claim_reserved;
+        use super::reserve_ranges;
 
         const GIB: u64 = 1 << 30;
-        let (base, end) = (1012 * GIB, 1024 * GIB);
+        let hole = 1012 * GIB..1024 * GIB;
+        let (base, end) = (hole.start, hole.end);
+        let reserved = [hole];
 
         // Wholly inside the allocator.
         let mut a = AddressAllocator::new(GuestAddress(8 * GIB), 2040 * GIB).unwrap();
-        claim_reserved(&mut a, base, end).unwrap();
+        reserve_ranges(&mut a, &reserved).unwrap();
         assert!(a.allocate(Some(GuestAddress(base)), 4096, None).is_none());
         assert!(
             a.allocate(Some(GuestAddress(end - 4096)), 4096, None)
@@ -6824,18 +7019,18 @@ mod tests {
         );
         assert!(a.allocate(Some(GuestAddress(end)), 4096, None).is_some());
 
-        // Straddling the allocator end, only the overlap is claimed.
+        // Straddling the allocator end, only the overlap is reserved.
         let mut a = AddressAllocator::new(GuestAddress(8 * GIB), 1008 * GIB).unwrap();
-        claim_reserved(&mut a, base, end).unwrap();
+        reserve_ranges(&mut a, &reserved).unwrap();
         assert!(a.allocate(Some(GuestAddress(base)), 4096, None).is_none());
         assert!(
             a.allocate(Some(GuestAddress(base - 4096)), 4096, None)
                 .is_some()
         );
 
-        // Clear of the allocator, nothing is claimed.
+        // Clear of the allocator, nothing is reserved.
         let mut a = AddressAllocator::new(GuestAddress(8 * GIB), 8 * GIB).unwrap();
-        claim_reserved(&mut a, base, end).unwrap();
+        reserve_ranges(&mut a, &reserved).unwrap();
         assert!(
             a.allocate(Some(GuestAddress(8 * GIB)), 8 * GIB, None)
                 .is_some()
@@ -6884,7 +7079,7 @@ mod tests {
 
     #[test]
     fn test_create_mmio_allocators() {
-        let res = create_mmio_allocators(0x100000, 0x3fffff, 1, &[1], 4 << 10);
+        let res = create_mmio_allocators(0x100000, 0x3fffff, 1, &[1], 4 << 10).unwrap();
         assert_eq!(res.len(), 1);
         assert_eq!(
             res[0].lock().unwrap().base(),
@@ -6895,7 +7090,7 @@ mod tests {
             vm_memory::GuestAddress(0x3fffff)
         );
 
-        let res = create_mmio_allocators(0x100000, 0x3fffff, 2, &[1, 1], 4 << 10);
+        let res = create_mmio_allocators(0x100000, 0x3fffff, 2, &[1, 1], 4 << 10).unwrap();
         assert_eq!(res.len(), 2);
         assert_eq!(
             res[0].lock().unwrap().base(),
@@ -6914,7 +7109,7 @@ mod tests {
             vm_memory::GuestAddress(0x3fffff)
         );
 
-        let res = create_mmio_allocators(0x100000, 0x3fffff, 2, &[2, 1], 4 << 10);
+        let res = create_mmio_allocators(0x100000, 0x3fffff, 2, &[2, 1], 4 << 10).unwrap();
         assert_eq!(res.len(), 2);
         assert_eq!(
             res[0].lock().unwrap().base(),
@@ -6931,6 +7126,12 @@ mod tests {
         assert_eq!(
             res[1].lock().unwrap().end(),
             vm_memory::GuestAddress(0x3fffff)
+        );
+
+        // The 3 MiB aperture rounds down to 0 for each of 1024 segments.
+        assert_matches!(
+            create_mmio_allocators(0x100000, 0x3fffff, 1024, &[1; 1024], 4 << 10),
+            Err(DeviceManagerError::PciSegmentMmioAperture(0))
         );
     }
 }

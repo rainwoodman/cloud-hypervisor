@@ -19,7 +19,6 @@
 //! - x86_64
 //! - arm64
 //! - riscv64 (experimental)
-//!
 
 /// Architecture specific definitions
 #[macro_use]
@@ -46,6 +45,7 @@ mod cpu;
 mod device;
 
 use std::result;
+use std::str::FromStr;
 use std::sync::Arc;
 #[cfg(target_arch = "x86_64")]
 use std::time::SystemTime;
@@ -62,6 +62,8 @@ pub use device::HypervisorDeviceError;
 pub use kvm::aarch64;
 #[cfg(all(feature = "kvm", target_arch = "riscv64"))]
 pub use kvm::{AiaState, riscv64};
+#[cfg(target_arch = "x86_64")]
+use serde::{Deserialize, Serialize};
 pub use vm::{
     DataMatch, HypervisorVmError, InterruptSourceConfig, LegacyIrqSourceConfig,
     MemoryConversionHandler, MemoryVisibility, MsiIrqSourceConfig, Vm, VmOps,
@@ -216,6 +218,7 @@ impl ClockData {
     /// Returns the clock with `CLOCK_REALTIME` filled from the host wall clock
     /// when absent, so a later restore can advance the guest to current wall
     /// time. No-op for backends without a realtime field (e.g. MSHV).
+    #[must_use]
     pub fn with_realtime_filled(mut self) -> Self {
         if !self.has_realtime() {
             self.set_realtime(SystemTime::now());
@@ -227,8 +230,14 @@ impl ClockData {
 /// Guest clock state preserved across pause/resume and snapshot/restore
 /// (`ClockData` on x86, `TimerState` on aarch64+kvm.
 /// The platform where it has not guest clock, `Option<ClockState>` will be None.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 #[cfg(target_arch = "x86_64")]
-pub type ClockState = ClockData;
+pub struct ClockState {
+    #[serde(rename = "clock")]
+    pub data: ClockData,
+    #[serde(default, skip_serializing_if = "Option::is_none", rename = "clock_tsc")]
+    pub tsc: Option<u64>,
+}
 #[cfg(all(target_arch = "aarch64", feature = "kvm"))]
 pub type ClockState = TimerState;
 #[cfg(not(any(target_arch = "x86_64", all(target_arch = "aarch64", feature = "kvm"))))]
@@ -248,15 +257,37 @@ pub struct TimerState {
     pub cntfrq: u64,
 }
 
+/// Whether to advance the saved guest clock or preserve its value on restore.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+pub enum SnapshotClockMode {
+    /// Advance the clock by the wall time elapsed since capture, when supported.
+    #[default]
+    Advance,
+    /// Restore the clock without adding elapsed wall time.
+    Preserve,
+}
+
+impl FromStr for SnapshotClockMode {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.to_lowercase().as_str() {
+            "advance" => Ok(Self::Advance),
+            "preserve" => Ok(Self::Preserve),
+            _ => Err(format!("Invalid clock restore mode: {s}")),
+        }
+    }
+}
+
 /// How the guest clock is re-established when the vCPUs resume: a same-host
-/// pause/resume left it running, whereas a snapshot restore / migration-receive
-/// means the guest was off-host and the clock must catch up to wall time.
+/// pause leaves it running, whereas snapshot restore and incoming migration
+/// use [`SnapshotClockMode`] to decide whether to add elapsed wall time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClockRestoreMode {
     /// Same-host pause -> resume; the clock kept running, nothing to advance.
     SameHostResume,
-    /// Restored from a snapshot or migrated in; advance to current wall time.
-    SnapshotRestore,
+    /// Resume from a snapshot or incoming migration using the specified clock mode.
+    SnapshotRestore(SnapshotClockMode),
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]

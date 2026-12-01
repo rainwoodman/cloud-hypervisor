@@ -15,10 +15,7 @@ use std::{fmt, result};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use vm_memory::bitmap::AtomicBitmap;
-
-type GuestMemoryMmap = vm_memory::GuestMemoryMmap<AtomicBitmap>;
-type GuestRegionMmap = vm_memory::GuestRegionMmap<AtomicBitmap>;
+use vm_allocator::{GuestMemory, GuestRegion};
 
 /// Type for returning error code.
 #[derive(Debug, Error)]
@@ -169,8 +166,8 @@ fn pagesize() -> usize {
 
 #[derive(Clone, Default)]
 pub struct NumaNode {
-    pub memory_regions: Vec<Arc<GuestRegionMmap>>,
-    pub hotplug_regions: Vec<Arc<GuestRegionMmap>>,
+    pub memory_regions: Vec<Arc<GuestRegion>>,
+    pub hotplug_regions: Vec<Arc<GuestRegion>>,
     pub cpus: Vec<u32>,
     pub pci_segments: Vec<u16>,
     pub distances: BTreeMap<u32, u8>,
@@ -250,6 +247,8 @@ impl DeviceInfoForFdt for MmioDeviceInfo {
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
+
     use super::{CpuProfileConfig, ParseCpuProfileError};
 
     #[test]
@@ -281,16 +280,16 @@ mod tests {
             "internal:intel-skylake",
             "unknown:profile",
         ] {
-            assert!(matches!(
+            assert_matches!(
                 invalid.parse::<CpuProfileConfig>(),
                 Err(ParseCpuProfileError::InvalidValue(value)) if value == invalid
-            ));
+            );
         }
 
         #[cfg(not(target_arch = "x86_64"))]
-        assert!(matches!(
+        assert_matches!(
             "path:cpu_profile.json".parse::<CpuProfileConfig>(),
             Err(ParseCpuProfileError::UnsupportedArchitecture)
-        ));
+        );
     }
 }

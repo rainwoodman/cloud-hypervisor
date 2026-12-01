@@ -16,10 +16,11 @@ use std::{panic, thread};
 use block::ImageType;
 use net_util::MacAddr;
 use test_infra::*;
+use vmm::vm_config::SocketType;
 use vmm_sys_util::tempdir::TempDir;
-use vmm_sys_util::tempfile::TempFile;
 use wait_timeout::ChildExt;
 
+use crate::common::QemuImgCommand;
 use crate::common::utils::{TargetApi, *};
 
 // Start cloud-hypervisor with no VM parameters, only the API server running.
@@ -236,13 +237,7 @@ pub(crate) fn _test_api_pause_resume(target_api: &TargetApi, guest: &Guest) {
         thread::sleep(Duration::new(2, 0));
 
         // SSH into the VM should fail
-        ssh_command_ip(
-            "grep -c processor /proc/cpuinfo",
-            &guest.network.guest_ip0,
-            2,
-            5,
-        )
-        .unwrap_err();
+        assert!(guest.wait_for_ssh_unresponsive(Duration::from_secs(10)));
 
         // Resume the VM
         assert!(target_api.remote_command("resume", None));
@@ -487,7 +482,6 @@ pub(crate) fn _test_guest_numa_nodes(use_fw: bool) {
             // Resize to the maximum amount of CPUs and check each NUMA
             // node has been assigned the right CPUs set.
             resize_command(&api_socket, Some(12), None, None, None);
-            thread::sleep(Duration::new(5, 0));
 
             guest.check_numa_common(
                 Some(&[3_840_000, 3_840_000, 3_840_000]),
@@ -608,7 +602,10 @@ pub(crate) fn test_vhost_user_net(
     let mut ch_command = GuestCommand::new(&guest);
     ch_command
         .args(["--cpus", format!("boot={}", num_queues / 2).as_str()])
-        .args(["--memory", "size=512M,hotplug_size=2048M,shared=on"])
+        .args([
+            "--memory",
+            "size=512M,hotplug_method=acpi,hotplug_size=2048M,shared=on",
+        ])
         .default_kernel_cmdline()
         .default_disks()
         .args(["--net", net_params.as_str()])
@@ -763,7 +760,10 @@ pub(crate) fn test_vhost_user_blk(
 
     let mut child = GuestCommand::new(&guest)
         .args(["--cpus", format!("boot={num_queues}").as_str()])
-        .args(["--memory", "size=512M,hotplug_size=2048M,shared=on"])
+        .args([
+            "--memory",
+            "size=512M,hotplug_method=acpi,hotplug_size=2048M,shared=on",
+        ])
         .default_kernel_cmdline()
         .default_disks()
         .args(["--disk", blk_params.as_str()])
@@ -934,19 +934,19 @@ pub(crate) fn _test_virtio_fs(
     let api_socket = temp_api_path(&guest.tmp_dir);
     let event_path = temp_event_monitor_path(&guest.tmp_dir);
 
-    let mut workload_path = dirs::home_dir().unwrap();
-    workload_path.push("workloads");
-
-    let mut shared_dir = workload_path;
-    shared_dir.push("shared_dir");
+    let shared_dir = guest.tmp_dir.as_path().join("virtiofs_shared");
+    fs::create_dir(&shared_dir).unwrap();
+    fs::write(shared_dir.join("file1"), "foo\n").unwrap();
+    fs::write(shared_dir.join("file3"), "bar\n").unwrap();
 
     let (mut daemon_child, virtiofsd_socket_path) =
         prepare_daemon(&guest.tmp_dir, shared_dir.to_str().unwrap());
 
     let mut guest_command = GuestCommand::new(&guest);
-    guest_command
-        .default_cpus()
-        .args(["--memory", "size=512M,hotplug_size=2048M,shared=on"]);
+    guest_command.default_cpus().args([
+        "--memory",
+        "size=512M,hotplug_method=acpi,hotplug_size=2048M,shared=on",
+    ]);
     if cfg!(target_arch = "aarch64") && hotplug {
         guest_command.args(["--firmware", edk2_path().to_str().unwrap()]);
     } else {
@@ -1085,8 +1085,11 @@ pub(crate) fn _test_virtio_fs(
     let (r, hotplug_daemon_child) = if r.is_ok() && hotplug {
         let _ = daemon_child.kill();
         let _ = daemon_child.wait();
-        // Remove the stale socket so wait_for_virtiofsd_socket actually waits
+        // Remove the stale socket so wait_for_virtiofsd_socket actually waits,
+        // and the pid file, which virtiofsd's sandboxed child keeps locked
+        // until it has exited, possibly after the parent waited for above.
         let _ = fs::remove_file(&virtiofsd_socket_path);
+        let _ = fs::remove_file(format!("{virtiofsd_socket_path}.pid"));
 
         let (daemon_child, virtiofsd_socket_path) =
             prepare_daemon(&guest.tmp_dir, shared_dir.to_str().unwrap());
@@ -1166,8 +1169,7 @@ pub(crate) fn test_virtio_pmem(discard_writes: bool, specify_size: bool) {
     let disk_config = UbuntuDiskConfig::new(JAMMY_IMAGE_NAME.to_string());
     let guest = Guest::new(Box::new(disk_config));
 
-    let pmem_temp_file = TempFile::new().unwrap();
-    pmem_temp_file.as_file().set_len(128 << 20).unwrap();
+    let pmem_temp_file = pmem_backing_file(128 << 20);
 
     Command::new("mkfs.ext4")
         .arg(pmem_temp_file.as_path())
@@ -1234,8 +1236,21 @@ pub(crate) fn test_virtio_pmem(discard_writes: bool, specify_size: bool) {
 }
 
 pub(crate) fn _test_virtio_vsock(guest: &Guest, hotplug: bool) {
+    _test_virtio_vsock_with_type(guest, hotplug, SocketType::Stream);
+}
+
+pub(crate) fn _test_virtio_vsock_with_type(guest: &Guest, hotplug: bool, socket_type: SocketType) {
     let socket = temp_vsock_path(&guest.tmp_dir);
     let api_socket = temp_api_path(&guest.tmp_dir);
+    let (type_name, sock_type) = match socket_type {
+        SocketType::Stream => ("stream", libc::SOCK_STREAM),
+        SocketType::SeqPacket => ("seqpacket", libc::SOCK_SEQPACKET),
+    };
+    let vsock_config = if socket_type == SocketType::Stream {
+        format!("cid=3,socket={socket}")
+    } else {
+        format!("cid=3,socket={socket},socket_type={type_name}")
+    };
 
     let mut cmd = GuestCommand::new(guest);
     cmd.args(["--api-socket", &api_socket]);
@@ -1250,7 +1265,7 @@ pub(crate) fn _test_virtio_vsock(guest: &Guest, hotplug: bool) {
     cmd.default_net();
 
     if !hotplug {
-        cmd.args(["--vsock", format!("cid=3,socket={socket}").as_str()]);
+        cmd.args(["--vsock", vsock_config.as_str()]);
     }
 
     let mut child = cmd.capture_output().spawn().unwrap();
@@ -1262,7 +1277,7 @@ pub(crate) fn _test_virtio_vsock(guest: &Guest, hotplug: bool) {
             let (cmd_success, cmd_output, _) = remote_command_w_output(
                 &api_socket,
                 "add-vsock",
-                Some(format!("cid=3,socket={socket},id=test0").as_str()),
+                Some(format!("{vsock_config},id=test0").as_str()),
             );
             assert!(cmd_success);
             assert!(
@@ -1279,10 +1294,10 @@ pub(crate) fn _test_virtio_vsock(guest: &Guest, hotplug: bool) {
         }
 
         // Validate vsock works as expected.
-        guest.check_vsock(socket.as_str());
+        guest.check_vsock(socket.as_str(), sock_type);
         guest.reboot_linux(0);
         // Validate vsock still works after a reboot.
-        guest.check_vsock(socket.as_str());
+        guest.check_vsock(socket.as_str(), sock_type);
 
         if hotplug {
             assert!(remote_command(&api_socket, "remove-device", Some("test0")));
@@ -1301,9 +1316,6 @@ pub(crate) fn test_memory_mergeable(mergeable: bool) {
     } else {
         "mergeable=off"
     };
-
-    // We assume the number of shared pages in the rest of the system to be constant
-    let ksm_ps_init = get_ksm_pages_shared();
 
     let disk_config1 = UbuntuDiskConfig::new(JAMMY_IMAGE_NAME.to_string());
     let guest1 = Guest::new(Box::new(disk_config1));
@@ -1328,8 +1340,6 @@ pub(crate) fn test_memory_mergeable(mergeable: bool) {
         panic!("Test should already be failed/panicked"); // To explicitly mark this block never return
     }
 
-    let ksm_ps_guest1 = get_ksm_pages_shared();
-
     let disk_config2 = UbuntuDiskConfig::new(JAMMY_IMAGE_NAME.to_string());
     let guest2 = Guest::new(Box::new(disk_config2));
     let mut child2 = GuestCommand::new(&guest2)
@@ -1343,19 +1353,20 @@ pub(crate) fn test_memory_mergeable(mergeable: bool) {
         .spawn()
         .unwrap();
 
+    // Look at the pages KSM has merged for these VMMs only, as the system
+    // wide count includes any other processes using KSM.
+    let pids = [child1.id(), child2.id()];
     let r = panic::catch_unwind(|| {
         guest2.wait_vm_boot().unwrap();
-        let ksm_ps_guest2 = get_ksm_pages_shared();
 
         if mergeable {
-            println!(
-                "ksm pages_shared after vm1 booted '{ksm_ps_guest1}', ksm pages_shared after vm2 booted '{ksm_ps_guest2}'"
-            );
-            // We are expecting the number of shared pages to increase as the number of VM increases
-            assert!(ksm_ps_guest1 < ksm_ps_guest2);
+            assert!(wait_until(Duration::from_secs(30), || pids
+                .iter()
+                .all(|pid| process_ksm_merging_pages(*pid) > 0)));
         } else {
-            assert!(ksm_ps_guest1 == ksm_ps_init);
-            assert!(ksm_ps_guest2 == ksm_ps_init);
+            for pid in pids {
+                assert_eq!(process_ksm_merging_pages(pid), 0);
+            }
         }
     });
 
@@ -1628,13 +1639,11 @@ pub(crate) fn _test_simple_launch(guest: &Guest, use_fw: bool) {
             &event_path
         ));
 
-        // It's been observed on the Bionic image that udev and snapd
-        // services can cause some delay in the VM's shutdown. Disabling
-        // them improves the reliability of this test.
+        // It's been observed on the Bionic image that the udev service can
+        // cause some delay in the VM's shutdown. Disabling it improves the
+        // reliability of this test.
         let _ = guest.ssh_command("sudo systemctl disable udev");
         let _ = guest.ssh_command("sudo systemctl stop udev");
-        let _ = guest.ssh_command("sudo systemctl disable snapd");
-        let _ = guest.ssh_command("sudo systemctl stop snapd");
 
         guest.ssh_command("sudo poweroff").unwrap();
         assert!(wait_for_latest_events_exact_str(
@@ -2092,13 +2101,10 @@ pub(crate) fn _test_virtio_block_dynamic_vhdx_expand(guest: &Guest) {
     let vhdx_path = vhdx_pathbuf.to_str().unwrap();
 
     // Generate a 100 MiB dynamic VHDX file
-    Command::new("qemu-img")
-        .arg("create")
-        .args(["-f", "vhdx"])
-        .arg(vhdx_path)
-        .arg(VIRTUAL_DISK_SIZE.to_string())
-        .output()
-        .expect("Expect generating dynamic VHDX image");
+    QemuImgCommand::new()
+        .create("vhdx", "")
+        .args(&[vhdx_path, &VIRTUAL_DISK_SIZE.to_string()])
+        .run("Expect generating dynamic VHDX image");
 
     // Check if the size matches with empty VHDx file size
     assert_eq!(vhdx_image_size(vhdx_path), EMPTY_VHDX_FILE_SIZE);
@@ -2155,20 +2161,12 @@ pub(crate) fn _test_virtio_block_vmdk(guest: &Guest, subformat: &str) {
 
     // Convert the prepared RAW OS disk into a flat VMDK. qemu-img writes the
     // extent file(s) next to the descriptor automatically.
-    let convert = Command::new("qemu-img")
-        .arg("convert")
-        .args(["-f", "raw"])
-        .args(["-O", "vmdk"])
-        .args(["-o", &format!("subformat={subformat}")])
-        .arg(&raw_os_disk)
-        .arg(vmdk_path_str)
-        .output()
-        .expect("Expect generating flat VMDK image from RAW image");
-    assert!(
-        convert.status.success(),
-        "qemu-img convert to VMDK (subformat={subformat}) failed: {}",
-        String::from_utf8_lossy(&convert.stderr)
-    );
+    QemuImgCommand::new()
+        .convert("raw", "vmdk", &format!("subformat={subformat}"))
+        .args(&[raw_os_disk.as_str(), vmdk_path_str])
+        .run(&format!(
+            "qemu-img convert to VMDK (subformat={subformat}) failed"
+        ));
 
     let mut cloud_child = GuestCommand::new(guest)
         .default_cpus()
@@ -2222,19 +2220,12 @@ pub(crate) fn _test_virtio_block_vmdk_enospc(guest: &Guest, subformat: &str) {
     let vmdk_path = guest.tmp_dir.as_path().join("data.vmdk");
     let vmdk_path_str = vmdk_path.to_str().unwrap();
 
-    let create = Command::new("qemu-img")
-        .arg("create")
-        .args(["-f", "vmdk"])
-        .args(["-o", &format!("subformat={subformat}")])
-        .arg(vmdk_path_str)
-        .arg(format!("{DISK_SIZE_MIB}M"))
-        .output()
-        .expect("Expect creating flat VMDK data disk");
-    assert!(
-        create.status.success(),
-        "qemu-img create VMDK (subformat={subformat}) failed: {}",
-        String::from_utf8_lossy(&create.stderr)
-    );
+    QemuImgCommand::new()
+        .create("vmdk", &format!("subformat={subformat}"))
+        .args(&[vmdk_path_str, &format!("{DISK_SIZE_MIB}M")])
+        .run(&format!(
+            "qemu-img create VMDK (subformat={subformat}) failed"
+        ));
 
     let mut cloud_child = GuestCommand::new(guest)
         .default_cpus()
@@ -2321,19 +2312,10 @@ pub(crate) fn _test_virtio_block_vmdk_extent_spanning(guest: &Guest, direct: boo
     let vmdk_path = base_dir.join("spanning.vmdk");
     let vmdk_path_str = vmdk_path.to_str().unwrap();
 
-    let create = Command::new("qemu-img")
-        .arg("create")
-        .args(["-f", "vmdk"])
-        .args(["-o", "subformat=twoGbMaxExtentFlat"])
-        .arg(vmdk_path_str)
-        .arg("3G")
-        .output()
-        .expect("Expect creating twoGbMaxExtentFlat VMDK data disk");
-    assert!(
-        create.status.success(),
-        "qemu-img create twoGbMaxExtentFlat VMDK failed: {}",
-        String::from_utf8_lossy(&create.stderr)
-    );
+    QemuImgCommand::new()
+        .create("vmdk", "subformat=twoGbMaxExtentFlat")
+        .args(&[vmdk_path_str, "3G"])
+        .run("qemu-img create twoGbMaxExtentFlat VMDK failed");
 
     let descriptor = fs::read_to_string(&vmdk_path).expect("read VMDK descriptor");
     let extent_lines: Vec<&str> = descriptor
@@ -2908,6 +2890,8 @@ pub(crate) fn _test_memory_overhead(guest: &Guest, guest_memory_size_kb: u32) {
 
     let max_overhead = if on_kvm_sev_snp() {
         MAXIMUM_VMM_OVERHEAD_KB_SEV_SNP
+    } else if cfg!(feature = "mshv") {
+        MAXIMUM_VMM_OVERHEAD_KB_MSHV
     } else {
         MAXIMUM_VMM_OVERHEAD_KB
     };
@@ -3450,7 +3434,11 @@ pub(crate) fn _test_watchdog(guest: &Guest) {
                     device_id: None,
                 },
             ];
-            assert!(check_latest_events_exact(&latest_events, &event_path));
+            assert!(wait_for_latest_events_exact(
+                Duration::from_secs(10),
+                &latest_events,
+                &event_path
+            ));
             assert!(remote_command(&api_socket, "resume", None));
 
             // Check no reboot
@@ -3660,12 +3648,14 @@ pub(crate) fn _test_macvtap(
     let mut child = guest_command.capture_output().spawn().unwrap();
 
     if hotplug {
-        // Wait for the VMM process to listen to the API socket
-        assert!(wait_until(Duration::from_secs(10), || remote_command(
-            &api_socket,
-            "ping",
-            None
-        )));
+        // Wait for the VMM to boot the VM, as a device added before that only
+        // goes into the VM's configuration, without being hotplugged.
+        assert!(wait_until(Duration::from_secs(10), || {
+            let (success, output, _) = remote_command_w_output(&api_socket, "info", None);
+            success
+                && serde_json::from_slice::<serde_json::Value>(&output)
+                    .is_ok_and(|info| info["state"] == "Running")
+        }));
         // Hotplug the virtio-net device
         let (cmd_success, cmd_output, _) =
             remote_command_w_output(&api_socket, "add-net", Some(&net_params));

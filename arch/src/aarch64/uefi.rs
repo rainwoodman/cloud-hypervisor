@@ -10,11 +10,12 @@ use crc_any::CRCu32;
 use thiserror::Error;
 use uuid::Uuid;
 use vm_memory::{
-    ByteValued, Bytes, GuestAddress, GuestMemory, GuestMemoryBackend, GuestMemoryRegion,
+    Bytes, GuestAddress, GuestMemoryBackend, GuestMemoryRegion, GuestMemoryRegionBytes,
+    MemoryRegionAddress,
 };
+use zerocopy::{FromBytes, Immutable, IntoBytes};
 
 use super::layout;
-use crate::GuestMemoryMmap;
 
 /// Errors while loading UEFI or writing boot tables.
 #[derive(Debug, Error)]
@@ -52,7 +53,7 @@ const LINUX_EFI_MEMRESERVE_TABLE_GUID: Uuid =
     Uuid::from_u128(0x888eb0c6_8ede_4ff5_a8f0_9aee5cb977c2);
 
 #[repr(C, packed)]
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, FromBytes, Immutable, IntoBytes)]
 struct SystemTable {
     signature: u64,
     revision: u32,
@@ -74,21 +75,15 @@ struct SystemTable {
     configuration_table: u64,
 }
 
-// SAFETY: All fields are integers and the packed layout has no implicit padding.
-unsafe impl ByteValued for SystemTable {}
-
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, FromBytes, Immutable, IntoBytes)]
 struct ConfigurationTable {
     guid: [u8; 16],
     table: u64,
 }
 
-// SAFETY: All fields are integers and the C layout has no implicit padding.
-unsafe impl ByteValued for ConfigurationTable {}
-
 #[repr(C)]
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, FromBytes, Immutable, IntoBytes)]
 struct MemoryDescriptor {
     memory_type: u32,
     padding: u32,
@@ -98,11 +93,8 @@ struct MemoryDescriptor {
     attribute: u64,
 }
 
-// SAFETY: All fields are integers and the C layout has no implicit padding.
-unsafe impl ByteValued for MemoryDescriptor {}
-
-pub(super) fn create_uefi_stub_tables(
-    guest_mem: &GuestMemoryMmap,
+pub(super) fn create_uefi_stub_tables<M: GuestMemoryBackend>(
+    guest_mem: &M,
     rsdp: GuestAddress,
 ) -> Result<u32> {
     let configuration_table = layout::EFI_TABLES_START.0 + size_of::<SystemTable>() as u64;
@@ -119,10 +111,10 @@ pub(super) fn create_uefi_stub_tables(
         ..Default::default()
     };
     let mut crc32 = CRCu32::crc32();
-    crc32.digest(system_table.as_slice());
+    crc32.digest(system_table.as_bytes());
     system_table.crc32 = crc32.get_crc();
     guest_mem
-        .write_obj(system_table, layout::EFI_TABLES_START)
+        .write_slice(system_table.as_bytes(), layout::EFI_TABLES_START)
         .map_err(Error::WriteTables)?;
 
     for (index, table) in [
@@ -147,8 +139,8 @@ pub(super) fn create_uefi_stub_tables(
     .enumerate()
     {
         guest_mem
-            .write_obj(
-                table,
+            .write_slice(
+                table.as_bytes(),
                 GuestAddress(
                     configuration_table + (index * size_of::<ConfigurationTable>()) as u64,
                 ),
@@ -157,10 +149,13 @@ pub(super) fn create_uefi_stub_tables(
     }
     // EFI_RT_PROPERTIES_TABLE: version 1, length 8, no runtime services.
     guest_mem
-        .write_obj([1u16, 8, 0, 0], GuestAddress(runtime_properties))
+        .write_slice(
+            ([1u16, 8, 0, 0]).as_bytes(),
+            GuestAddress(runtime_properties),
+        )
         .map_err(Error::WriteTables)?;
     guest_mem
-        .write_obj([0u64; 2], GuestAddress(memory_reserve))
+        .write_slice(([0u64; 2]).as_bytes(), GuestAddress(memory_reserve))
         .map_err(Error::WriteTables)?;
     let vendor: Vec<u8> = "Cloud Hypervisor\0"
         .encode_utf16()
@@ -198,8 +193,8 @@ pub(super) fn create_uefi_stub_tables(
     }
     for (index, descriptor) in memory_map.into_iter().enumerate() {
         guest_mem
-            .write_obj(
-                descriptor,
+            .write_slice(
+                descriptor.as_bytes(),
                 GuestAddress(MEMORY_MAP_START.0 + (index * size_of::<MemoryDescriptor>()) as u64),
             )
             .map_err(Error::WriteTables)?;
@@ -207,11 +202,7 @@ pub(super) fn create_uefi_stub_tables(
     Ok(memory_map_size as u32)
 }
 
-pub fn load_uefi<F, M: GuestMemory>(
-    guest_mem: &M,
-    guest_addr: GuestAddress,
-    uefi_image: &mut F,
-) -> Result<()>
+pub fn load_uefi<F, M: GuestMemoryRegionBytes>(guest_region: &M, uefi_image: &mut F) -> Result<()>
 where
     F: Read + Seek + AsFd,
 {
@@ -224,7 +215,7 @@ where
         return Err(Error::UefiTooBig);
     }
     uefi_image.rewind().map_err(|_| Error::SeekUefiStart)?;
-    guest_mem
-        .read_exact_volatile_from(guest_addr, &mut uefi_image.as_fd(), uefi_size)
+    guest_region
+        .read_exact_volatile_from(MemoryRegionAddress(0), &mut uefi_image.as_fd(), uefi_size)
         .map_err(|_| Error::ReadUefiImage)
 }

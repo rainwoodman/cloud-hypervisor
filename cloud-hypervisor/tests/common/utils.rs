@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Output, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::string::String;
 use std::sync::mpsc;
 use std::sync::mpsc::Receiver;
@@ -15,13 +15,19 @@ use std::{cmp, fs, io, panic, thread};
 use block::formats::qcow::ImageType as QcowImageType;
 use test_infra::*;
 use vmm_sys_util::tempdir::TempDir;
+use vmm_sys_util::tempfile::TempFile;
 use wait_timeout::ChildExt;
+
+use crate::common::QemuImgCommand;
 
 const QCOW2_INCOMPATIBLE_FEATURES_OFFSET: u64 = 72;
 // 10MB is our maximum accepted overhead.
 pub(crate) const MAXIMUM_VMM_OVERHEAD_KB: u32 = 10 * 1024;
-// The KVM SEV-SNP build (igvm+sev_snp+fw_cfg) has a larger size
-pub(crate) const MAXIMUM_VMM_OVERHEAD_KB_SEV_SNP: u32 = 12 * 1024;
+// The KVM SEV-SNP build (igvm+sev_snp+fw_cfg) has a larger size, which the
+// runtime checks of the test builds increase further.
+pub(crate) const MAXIMUM_VMM_OVERHEAD_KB_SEV_SNP: u32 = 13 * 1024;
+// The overhead measured under MSHV is larger and varies from run to run.
+pub(crate) const MAXIMUM_VMM_OVERHEAD_KB_MSHV: u32 = 13 * 1024;
 
 // This enum exists to make it more convenient to
 // implement test for both D-Bus and REST APIs.
@@ -162,7 +168,9 @@ pub(crate) fn prepare_vubd(
         .spawn()
         .unwrap();
 
-    thread::sleep(Duration::new(10, 0));
+    assert!(wait_until(Duration::from_secs(10), || {
+        Path::new(&vubd_socket_path).exists()
+    }));
 
     (child, vubd_socket_path)
 }
@@ -336,9 +344,11 @@ pub(crate) fn resize_command(
                 device_id: None,
             },
         ];
-        // See: #5938
-        thread::sleep(Duration::new(1, 0));
-        assert!(check_latest_events_exact(&latest_events, event_path));
+        assert!(wait_for_latest_events_exact(
+            Duration::from_secs(30),
+            &latest_events,
+            event_path
+        ));
     }
 
     ret
@@ -502,7 +512,9 @@ pub(crate) fn setup_ovs_dpdk_guests(
             .unwrap();
 
         // Check the connection works properly between the two VMs
-        guest2.ssh_command("nc -vz 172.100.0.1 12345").unwrap();
+        guest2
+            .ssh_command("nc -vz -w 10 172.100.0.1 12345")
+            .unwrap();
     });
     if r.is_err() {
         cleanup_ovs_dpdk();
@@ -716,11 +728,11 @@ pub(super) fn get_msi_interrupt_pattern() -> String {
 pub(super) type PrepareNetDaemon =
     dyn Fn(&TempDir, &str, Option<&str>, Option<&str>, Option<u16>, u16, bool) -> (Command, String);
 
-pub(super) fn get_ksm_pages_shared() -> u32 {
-    fs::read_to_string("/sys/kernel/mm/ksm/pages_shared")
+pub(super) fn process_ksm_merging_pages(pid: u32) -> u64 {
+    fs::read_to_string(format!("/proc/{pid}/ksm_merging_pages"))
         .unwrap()
         .trim()
-        .parse::<u32>()
+        .parse::<u64>()
         .unwrap()
 }
 
@@ -800,18 +812,21 @@ pub(crate) fn get_counters(api_socket: &str) -> Counters {
     let (cmd_success, cmd_output, _) = remote_command_w_output(api_socket, "counters", None);
     assert!(cmd_success);
 
-    let counters: HashMap<&str, HashMap<&str, u64>> =
-        serde_json::from_slice(&cmd_output).unwrap_or_default();
+    let counters: HashMap<&str, HashMap<&str, serde_json::Value>> =
+        serde_json::from_slice(&cmd_output).unwrap();
 
-    let rx_bytes = *counters.get("_net2").unwrap().get("rx_bytes").unwrap();
-    let rx_frames = *counters.get("_net2").unwrap().get("rx_frames").unwrap();
-    let tx_bytes = *counters.get("_net2").unwrap().get("tx_bytes").unwrap();
-    let tx_frames = *counters.get("_net2").unwrap().get("tx_frames").unwrap();
+    assert_eq!(counters["_net2"]["device_type"], "net");
+    assert_eq!(counters["_disk0"]["device_type"], "block");
 
-    let read_bytes = *counters.get("_disk0").unwrap().get("read_bytes").unwrap();
-    let write_bytes = *counters.get("_disk0").unwrap().get("write_bytes").unwrap();
-    let read_ops = *counters.get("_disk0").unwrap().get("read_ops").unwrap();
-    let write_ops = *counters.get("_disk0").unwrap().get("write_ops").unwrap();
+    let rx_bytes = counters["_net2"]["rx_bytes"].as_u64().unwrap();
+    let rx_frames = counters["_net2"]["rx_frames"].as_u64().unwrap();
+    let tx_bytes = counters["_net2"]["tx_bytes"].as_u64().unwrap();
+    let tx_frames = counters["_net2"]["tx_frames"].as_u64().unwrap();
+
+    let read_bytes = counters["_disk0"]["read_bytes"].as_u64().unwrap();
+    let write_bytes = counters["_disk0"]["write_bytes"].as_u64().unwrap();
+    let read_ops = counters["_disk0"]["read_ops"].as_u64().unwrap();
+    let write_ops = counters["_disk0"]["write_ops"].as_u64().unwrap();
 
     Counters {
         rx_bytes,
@@ -922,9 +937,46 @@ pub(crate) fn vm_state(api_socket: &str) -> String {
     state.to_string()
 }
 
+/// Create a file of `size` bytes to back a virtio-pmem device. It is created
+/// in /dev/shm, as guests under MSHV cannot use virtio-pmem devices backed by
+/// shared mappings of files on XFS, which the CI runners use for /tmp.
+pub(crate) fn pmem_backing_file(size: u64) -> TempFile {
+    let file = TempFile::new_in(Path::new("/dev/shm")).unwrap();
+    file.as_file().set_len(size).unwrap();
+    file
+}
+
 pub(crate) fn make_virtio_block_guest(factory: &GuestFactory, image_name: &str) -> Guest {
     let disk_config = UbuntuDiskConfig::new(image_name.to_string());
     factory.create_guest(Box::new(disk_config)).with_cpu(4)
+}
+
+/// Replace the guest's raw OS disk with a QCOW2 image of it compressed with
+/// `compression_type`.
+pub(crate) fn compress_os_disk(guest: &Guest, compression_type: &str) {
+    let os_disk = guest.disk_config.disk(DiskType::OperatingSystem).unwrap();
+    let compressed = format!("{os_disk}.qcow2");
+    QemuImgCommand::new()
+        .convert(
+            "raw",
+            "qcow2",
+            &format!("compression_type={compression_type}"),
+        )
+        .args(&["-c", "-m", "16", "-W", &os_disk, &compressed])
+        .run("Failed to compress the OS disk");
+    fs::rename(&compressed, &os_disk).expect("Failed to replace the OS disk");
+}
+
+/// Replace the guest's OS disk with a QCOW2 overlay backed by it, where
+/// `backing_format` is the format of the original disk.
+pub(crate) fn overlay_os_disk(guest: &Guest, backing_format: &str) {
+    let os_disk = guest.disk_config.disk(DiskType::OperatingSystem).unwrap();
+    let backing = format!("{os_disk}.backing");
+    fs::rename(&os_disk, &backing).expect("Failed to move the OS disk");
+    QemuImgCommand::new()
+        .create("qcow2", "")
+        .args(&["-b", &backing, "-F", backing_format, &os_disk])
+        .run("Failed to create the OS disk overlay");
 }
 
 pub(crate) fn compute_backing_checksum(
@@ -976,7 +1028,9 @@ pub(crate) fn disk_check_consistency(
     initial_backing_checksum: Option<(PathBuf, String, u32)>,
 ) {
     let path = resolve_disk_path(path_or_image_name);
-    let output = run_qemu_img(&path, &["check"], None);
+    let output = QemuImgCommand::new()
+        .check(path.to_str().unwrap())
+        .run("qemu-img check failed");
 
     assert!(
         output.status.success(),
@@ -994,7 +1048,9 @@ pub(crate) fn disk_check_consistency(
 
     if let Some((backing_path, format, initial_checksum)) = initial_backing_checksum {
         if format.parse::<QcowImageType>().ok() != Some(QcowImageType::Raw) {
-            let output = run_qemu_img(&backing_path, &["check"], None);
+            let output = QemuImgCommand::new()
+                .check(backing_path.to_str().unwrap())
+                .run("qemu-img check of backing file failed");
 
             assert!(
                 output.status.success(),
@@ -1012,21 +1068,11 @@ pub(crate) fn disk_check_consistency(
     }
 }
 
-pub(crate) fn run_qemu_img(path: &Path, args: &[&str], trailing_args: Option<&[&str]>) -> Output {
-    let mut cmd = Command::new("qemu-img");
-    cmd.arg(args[0])
-        .args(&args[1..])
-        .arg(path.to_str().unwrap());
-    if let Some(extra) = trailing_args {
-        cmd.args(extra);
-    }
-    cmd.output().unwrap()
-}
-
 fn get_image_info(path: &Path) -> Option<serde_json::Value> {
-    let output = run_qemu_img(path, &["info", "-U", "--output=json"], None);
+    let output = QemuImgCommand::new()
+        .info(path.to_str().unwrap())
+        .run("qemu-img info failed");
 
-    output.status.success().then_some(())?;
     serde_json::from_slice(&output.stdout).ok()
 }
 

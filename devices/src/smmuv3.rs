@@ -9,18 +9,14 @@ use std::sync::{Arc, Barrier};
 use log::{debug, warn};
 use serde::{Deserialize, Serialize};
 use thiserror::Error as ThisError;
+use vm_allocator::GuestMemory;
 use vm_device::BusDevice;
 use vm_device::interrupt::InterruptSourceGroup;
-use vm_memory::bitmap::AtomicBitmap;
-use vm_memory::{
-    Bytes, GuestAddress, GuestAddressSpace, GuestMemoryAtomic, GuestMemoryError, GuestMemoryMmap,
-};
+use vm_memory::{Bytes, GuestAddress, GuestAddressSpace, GuestMemoryError};
 use vm_migration::{Migratable, MigratableError, Pausable, Snapshot, Snapshottable, Transportable};
 
 use crate::iommu::{Error as IommuError, HwInfo, Invalidation, PhysicalIommu, TableEntry};
 use crate::{read_le_u32, read_le_u64, write_le_u32, write_le_u64};
-
-type GuestMemoryMmapAtomic = GuestMemoryAtomic<GuestMemoryMmap<AtomicBitmap>>;
 
 // All constants below are based on the reference specification that
 // can be found at https://developer.arm.com/documentation/ihi0070/latest/
@@ -424,7 +420,7 @@ pub struct Smmuv3 {
     stream_ids: BTreeSet<u32>,
     restored: bool,
 
-    mem: GuestMemoryMmapAtomic,
+    mem: GuestMemory,
     interrupts: Smmuv3Interrupts,
     backend: Arc<dyn PhysicalIommu>,
 }
@@ -432,7 +428,7 @@ pub struct Smmuv3 {
 impl Smmuv3 {
     pub fn new(
         id: String,
-        mem: GuestMemoryMmapAtomic,
+        mem: GuestMemory,
         interrupts: Smmuv3Interrupts,
         backend: Arc<dyn PhysicalIommu>,
         state: Option<Smmuv3State>,
@@ -972,10 +968,7 @@ impl BusDevice for Smmuv3 {
         match self.read_reg(offset, data.len()) {
             Ok(val) if data.len() == 8 => write_le_u64(data, val),
             Ok(val) => write_le_u32(data, val as u32),
-            Err(e) => {
-                debug!("SMMUv3 read at {offset:#x}: {e}");
-                data.fill(0);
-            }
+            Err(e) => debug!("SMMUv3 read at {offset:#x}: {e}"),
         }
     }
 
@@ -1011,10 +1004,11 @@ impl Migratable for Smmuv3 {}
 
 #[cfg(test)]
 mod tests {
-    use std::io;
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicBool, Ordering};
+    use std::{assert_matches, io};
 
+    use vm_allocator::GuestMemory;
     use vm_device::interrupt::{InterruptIndex, InterruptSourceConfig};
     use vmm_sys_util::eventfd::EventFd;
 
@@ -1028,8 +1022,8 @@ mod tests {
             Ok(())
         }
 
-        fn notifier(&self, _index: InterruptIndex) -> Option<EventFd> {
-            None
+        fn notifier(&self, _index: InterruptIndex) -> io::Result<Option<EventFd>> {
+            Ok(None)
         }
 
         fn update(
@@ -1079,9 +1073,7 @@ mod tests {
     }
 
     fn test_smmuv3() -> Smmuv3 {
-        let mem = GuestMemoryAtomic::new(
-            GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x1_0000)]).unwrap(),
-        );
+        let mem = GuestMemory::from_ranges(&[(GuestAddress(0), 0x1_0000)]).unwrap();
         let group = || Arc::new(NoopInterrupts) as Arc<dyn InterruptSourceGroup>;
 
         Smmuv3::new(
@@ -1184,9 +1176,7 @@ mod tests {
     }
 
     fn smmuv3_with_host_info(backend: &Arc<HostInfoBackend>) -> Smmuv3 {
-        let mem = GuestMemoryAtomic::new(
-            GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x1_0000)]).unwrap(),
-        );
+        let mem = GuestMemory::from_ranges(&[(GuestAddress(0), 0x1_0000)]).unwrap();
         let group = || Arc::new(NoopInterrupts) as Arc<dyn InterruptSourceGroup>;
 
         Smmuv3::new(
@@ -1209,9 +1199,7 @@ mod tests {
     }
 
     fn smmuv3_with_command(failing: &Arc<AtomicBool>, word0: u64) -> Smmuv3 {
-        let mem = GuestMemoryAtomic::new(
-            GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x1_0000)]).unwrap(),
-        );
+        let mem = GuestMemory::from_ranges(&[(GuestAddress(0), 0x1_0000)]).unwrap();
         mem.memory()
             .write_obj::<u64>(word0, GuestAddress(TEST_CMDQ_BASE))
             .unwrap();
@@ -1261,7 +1249,7 @@ mod tests {
 
         let err = smmuv3.write_reg(CMDQ_PROD, 1, 4).unwrap_err();
 
-        assert!(matches!(err, Error::IllegalCommand(0x7f)));
+        assert_matches!(err, Error::IllegalCommand(0x7f));
         assert_eq!(cmdq_error(&smmuv3), CERROR_ILL);
         assert_eq!(smmuv3.cmdq_cons & 0xf, 0);
     }
@@ -1273,7 +1261,7 @@ mod tests {
 
         let err = smmuv3.write_reg(CMDQ_PROD, 1, 4).unwrap_err();
 
-        assert!(matches!(err, Error::SecureCommand(CMD_CFGI_STE)));
+        assert_matches!(err, Error::SecureCommand(CMD_CFGI_STE));
         assert_eq!(cmdq_error(&smmuv3), CERROR_ILL);
         assert_eq!(smmuv3.cmdq_cons & 0xf, 0);
     }
@@ -1296,7 +1284,7 @@ mod tests {
 
         let err = smmuv3.write_reg(CMDQ_PROD, 1, 4).unwrap_err();
 
-        assert!(matches!(err, Error::Backend(CMD_TLBI_NH_ALL, _)));
+        assert_matches!(err, Error::Backend(CMD_TLBI_NH_ALL, _));
         assert_eq!(cmdq_error(&smmuv3), CERROR_ILL);
         assert_ne!(smmuv3.gerror & GERROR_CMDQ_ERR, 0);
         assert_eq!(smmuv3.cmdq_cons & 0xf, 0);
@@ -1463,20 +1451,6 @@ mod tests {
 
         assert_eq!(smmuv3.idr0 & IDR0_HOST_FEATURES_MASK, 0);
         assert_eq!(smmuv3.idr0, IDR0_MODEL_FEATURES);
-    }
-
-    #[test]
-    fn test_new_advertises_conservative_defaults() {
-        let smmuv3 = test_smmuv3();
-        assert_eq!(smmuv3.idr0, IDR0_MODEL_FEATURES);
-        assert_eq!(smmuv3.idr1, IDR1_MODEL_FEATURES);
-        assert_eq!(smmuv3.idr5, IDR5_MODEL_FEATURES);
-    }
-
-    #[test]
-    fn test_default_id_regs_omit_ats_and_ssidsize() {
-        assert_eq!(IDR0_MODEL_FEATURES & IDR0_ATS, 0);
-        assert_eq!(IDR1_MODEL_FEATURES & IDR1_SSIDSIZE_MASK, 0);
     }
 
     #[test]

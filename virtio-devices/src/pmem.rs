@@ -7,9 +7,9 @@
 // SPDX-License-Identifier: Apache-2.0 AND BSD-3-Clause
 
 use std::fs::File;
+use std::ops::Deref;
 use std::os::unix::io::AsRawFd;
-use std::sync::atomic::AtomicBool;
-use std::sync::{Arc, Barrier};
+use std::sync::Arc;
 use std::{io, result};
 
 use anyhow::anyhow;
@@ -19,15 +19,15 @@ use seccompiler::SeccompAction;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use virtio_queue::{DescriptorChain, Queue, QueueT};
-use vm_device::UserspaceMapping;
+use vm_allocator::GuestRegion;
 use vm_memory::{
-    Address, ByteValued, Bytes, GuestAddress, GuestAddressSpace, GuestMemoryAtomic,
-    GuestMemoryError, GuestMemoryLoadGuard,
+    Address, Bytes, GuestAddress, GuestAddressSpace, GuestMemoryBackend, GuestMemoryError,
 };
 use vm_migration::{Migratable, MigratableError, Pausable, Snapshot, Snapshottable, Transportable};
 use vm_virtio::AccessPlatform;
 use vm_virtio::checked_descriptor::DescriptorChainExt;
 use vmm_sys_util::eventfd::EventFd;
+use zerocopy::{FromBytes, FromZeros, Immutable, IntoBytes};
 
 use super::{
     ActivateError, ActivateResult, EPOLL_HELPER_EVENT_LAST, EpollHelper, EpollHelperError,
@@ -36,7 +36,8 @@ use super::{
 };
 use crate::device::ActivationContext;
 use crate::seccomp_filters::Thread;
-use crate::{GuestMemoryMmap, VirtioInterrupt, VirtioInterruptType};
+use crate::thread_helper::PauseCommon;
+use crate::{GuestMemory, VirtioInterrupt, VirtioInterruptType};
 
 const QUEUE_SIZE: u16 = 256;
 const QUEUE_SIZES: &[u16] = &[QUEUE_SIZE];
@@ -48,33 +49,24 @@ const VIRTIO_PMEM_RESP_TYPE_EIO: u32 = 1;
 // New descriptors are pending on the virtio queue.
 const QUEUE_AVAIL_EVENT: u16 = EPOLL_HELPER_EVENT_LAST + 1;
 
-#[derive(Copy, Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Copy, Clone, Debug, Default, Serialize, Deserialize, FromBytes, Immutable, IntoBytes)]
 #[repr(C)]
 struct VirtioPmemConfig {
     start: u64,
     size: u64,
 }
 
-// SAFETY: it only has data and has no implicit padding.
-unsafe impl ByteValued for VirtioPmemConfig {}
-
-#[derive(Copy, Clone, Debug, Default)]
+#[derive(Copy, Clone, Debug, Default, FromBytes, Immutable, IntoBytes)]
 #[repr(C)]
 struct VirtioPmemReq {
     type_: u32,
 }
 
-// SAFETY: it only has data and has no implicit padding.
-unsafe impl ByteValued for VirtioPmemReq {}
-
-#[derive(Copy, Clone, Debug, Default)]
+#[derive(Copy, Clone, Debug, Default, FromBytes, Immutable, IntoBytes)]
 #[repr(C)]
 struct VirtioPmemResp {
     ret: u32,
 }
-
-// SAFETY: it only has data and has no implicit padding.
-unsafe impl ByteValued for VirtioPmemResp {}
 
 #[derive(Error, Debug)]
 enum Error {
@@ -106,10 +98,14 @@ struct Request {
 }
 
 impl Request {
-    fn parse(
-        desc_chain: &mut DescriptorChain<GuestMemoryLoadGuard<GuestMemoryMmap>>,
+    fn parse<M>(
+        desc_chain: &mut DescriptorChain<M>,
         access_platform: Option<&dyn AccessPlatform>,
-    ) -> result::Result<Request, Error> {
+    ) -> result::Result<Request, Error>
+    where
+        M: Deref,
+        M::Target: GuestMemoryBackend,
+    {
         let desc = desc_chain
             .next_checked(access_platform)
             .map_err(|addr| Error::GuestMemory(GuestMemoryError::InvalidGuestAddress(addr)))?
@@ -123,9 +119,10 @@ impl Request {
             return Err(Error::InvalidRequest);
         }
 
-        let request: VirtioPmemReq = desc_chain
+        let mut request = VirtioPmemReq::new_zeroed();
+        desc_chain
             .memory()
-            .read_obj(desc.addr())
+            .read_slice(request.as_mut_bytes(), desc.addr())
             .map_err(Error::GuestMemory)?;
 
         let request_type = match request.type_ {
@@ -155,7 +152,7 @@ impl Request {
 }
 
 struct PmemEpollHandler {
-    mem: GuestMemoryAtomic<GuestMemoryMmap>,
+    mem: GuestMemory,
     queue: Queue,
     disk: File,
     interrupt_cb: Arc<dyn VirtioInterrupt>,
@@ -186,7 +183,10 @@ impl PmemEpollHandler {
                     };
 
                     let resp = VirtioPmemResp { ret: status_code };
-                    match desc_chain.memory().write_obj(resp, req.status_addr) {
+                    match desc_chain
+                        .memory()
+                        .write_slice(resp.as_bytes(), req.status_addr)
+                    {
                         Ok(_) => size_of::<VirtioPmemResp>() as u32,
                         Err(e) => {
                             error!("bad guest memory address: {e}");
@@ -218,14 +218,10 @@ impl PmemEpollHandler {
             })
     }
 
-    fn run(
-        &mut self,
-        paused: &AtomicBool,
-        paused_sync: &Barrier,
-    ) -> result::Result<(), EpollHelperError> {
+    fn run(&mut self, pause_common: &PauseCommon) -> result::Result<(), EpollHelperError> {
         let mut helper = EpollHelper::new(&self.kill_evt, &self.pause_evt)?;
         helper.add_event(self.queue_evt.as_raw_fd(), QUEUE_AVAIL_EVENT)?;
-        helper.run(paused, paused_sync, self)?;
+        helper.run(pause_common, self)?;
 
         Ok(())
     }
@@ -269,7 +265,7 @@ pub struct Pmem {
     id: String,
     disk: Option<File>,
     config: VirtioPmemConfig,
-    mapping: UserspaceMapping,
+    _mapping: GuestRegion,
     seccomp_action: SeccompAction,
     exit_evt: EventFd,
 }
@@ -287,7 +283,7 @@ impl Pmem {
         id: String,
         disk: File,
         addr: GuestAddress,
-        mapping: UserspaceMapping,
+        mapping: GuestRegion,
         access_platform_enabled: bool,
         seccomp_action: SeccompAction,
         exit_evt: EventFd,
@@ -295,6 +291,13 @@ impl Pmem {
     ) -> io::Result<Pmem> {
         let (avail_features, acked_features, config, paused) = if let Some(state) = state {
             info!("Restoring virtio-pmem {id}");
+            let size = u64::from_le(state.config.size);
+            if size != mapping.size() as u64 {
+                return Err(io::Error::other(format!(
+                    "Size {:#x} differs from the restored size {size:#x}",
+                    mapping.size()
+                )));
+            }
             (
                 state.avail_features,
                 state.acked_features,
@@ -304,7 +307,7 @@ impl Pmem {
         } else {
             let config = VirtioPmemConfig {
                 start: addr.raw_value().to_le(),
-                size: (mapping.mapping.size() as u64).to_le(),
+                size: (mapping.size() as u64).to_le(),
             };
 
             let mut avail_features = 1u64 << VIRTIO_F_VERSION_1;
@@ -319,17 +322,15 @@ impl Pmem {
             common: VirtioCommon {
                 device_type: VirtioDeviceType::Pmem as u32,
                 queue_sizes: QUEUE_SIZES.to_vec(),
-                paused_sync: Some(Arc::new(Barrier::new(2))),
                 avail_features,
                 acked_features,
                 min_queues: 1,
-                paused: Arc::new(AtomicBool::new(paused)),
-                ..Default::default()
+                ..VirtioCommon::new(paused)?
             },
             id,
             disk: Some(disk),
             config,
-            mapping,
+            _mapping: mapping,
             seccomp_action,
             exit_evt,
         })
@@ -367,7 +368,7 @@ impl VirtioDevice for Pmem {
     }
 
     fn read_config(&self, offset: u64, data: &mut [u8]) {
-        self.read_config_from_slice(self.config.as_slice(), offset, data);
+        self.read_config_from_slice(self.config.as_bytes(), offset, data);
     }
 
     fn activate(&mut self, context: ActivationContext) -> ActivateResult {
@@ -376,6 +377,7 @@ impl VirtioDevice for Pmem {
             interrupt_cb,
             mut queues,
             device_status,
+            ..
         } = context;
         self.common.activate(&queues, Arc::clone(&interrupt_cb))?;
         let (kill_evt, pause_evt) = self.common.dup_eventfds()?;
@@ -398,9 +400,6 @@ impl VirtioDevice for Pmem {
                 access_platform: self.common.access_platform(),
             };
 
-            let paused = Arc::clone(&self.common.paused);
-            let paused_sync = self.common.paused_sync.clone();
-
             self.common.spawn_worker(
                 &self.id,
                 &self.seccomp_action,
@@ -408,7 +407,7 @@ impl VirtioDevice for Pmem {
                 &self.exit_evt,
                 Arc::clone(&device_status),
                 Arc::clone(&interrupt_cb),
-                move || handler.run(&paused, paused_sync.as_ref().unwrap()),
+                move |pause_common| handler.run(pause_common),
             )?;
 
             event!("virtio-device", "activated", "id", &self.id);
@@ -422,16 +421,16 @@ impl VirtioDevice for Pmem {
         event!("virtio-device", "reset", "id", &self.id);
     }
 
-    fn userspace_mappings(&self) -> Vec<UserspaceMapping> {
-        vec![self.mapping.clone()]
-    }
-
     fn set_access_platform(&mut self, access_platform: Arc<dyn AccessPlatform>) {
         self.common.set_access_platform(access_platform);
     }
 
     fn access_platform(&self) -> Option<Arc<dyn AccessPlatform>> {
         self.common.access_platform()
+    }
+
+    fn is_removable(&self) -> bool {
+        true
     }
 }
 

@@ -10,10 +10,12 @@ use std::result;
 use libc::c_uchar;
 use log::{info, warn};
 use thiserror::Error;
-use vm_memory::{Address, ByteValued, Bytes, GuestAddress, GuestMemoryBackend, GuestMemoryError};
+use vm_memory::{Address, Bytes, GuestAddress, GuestMemoryBackend, GuestMemoryError};
+#[cfg(test)]
+use zerocopy::FromZeros;
+use zerocopy::{FromBytes, Immutable, IntoBytes};
 
 use super::MAX_SUPPORTED_CPUS_LEGACY;
-use crate::GuestMemoryMmap;
 use crate::layout::{APIC_START, HIGH_RAM_START, IOAPIC_START};
 use crate::x86_64::{get_x2apic_id, mpspec};
 
@@ -65,9 +67,9 @@ const CPU_STEPPING: u32 = 0x600;
 const CPU_FEATURE_APIC: u32 = 0x200;
 const CPU_FEATURE_FPU: u32 = 0x001;
 
-fn compute_checksum<T: Copy + ByteValued>(v: &T) -> u8 {
+fn compute_checksum<T: FromBytes + IntoBytes + Immutable + Copy + Send + Sync>(v: &T) -> u8 {
     let mut checksum: u8 = 0;
-    for i in v.as_slice().iter() {
+    for i in v.as_bytes().iter() {
         checksum = checksum.wrapping_add(*i);
     }
     checksum
@@ -89,9 +91,9 @@ fn compute_mp_size(num_cpus: u32) -> usize {
 }
 
 /// Performs setup of the MP table for the given `num_cpus`.
-pub(super) fn setup_mptable(
+pub(super) fn setup_mptable<M: GuestMemoryBackend>(
     offset: GuestAddress,
-    mem: &GuestMemoryMmap,
+    mem: &M,
     num_cpus: u32,
     topology: Option<(u16, u16, u16, u16)>,
 ) -> Result<()> {
@@ -138,7 +140,7 @@ pub(super) fn setup_mptable(
         mpf_intel.specification = 4;
         mpf_intel.physptr = (base_mp.raw_value() + size) as u32;
         mpf_intel.checksum = mpf_intel_compute_checksum(&mpf_intel);
-        mem.write_obj(mpf_intel, base_mp)
+        mem.write_slice(mpf_intel.as_bytes(), base_mp)
             .map_err(Error::WriteMpfIntel)?;
         base_mp = base_mp.unchecked_add(size);
     }
@@ -165,7 +167,7 @@ pub(super) fn setup_mptable(
                 featureflag: CPU_FEATURE_APIC | CPU_FEATURE_FPU,
                 ..Default::default()
             };
-            mem.write_obj(mpc_cpu, base_mp)
+            mem.write_slice(mpc_cpu.as_bytes(), base_mp)
                 .map_err(Error::WriteMpcCpu)?;
             base_mp = base_mp.unchecked_add(size as u64);
             checksum = checksum.wrapping_add(compute_checksum(&mpc_cpu));
@@ -178,7 +180,7 @@ pub(super) fn setup_mptable(
             busid: 0,
             bustype: *BUS_TYPE_ISA,
         };
-        mem.write_obj(mpc_bus, base_mp)
+        mem.write_slice(mpc_bus.as_bytes(), base_mp)
             .map_err(Error::WriteMpcBus)?;
         base_mp = base_mp.unchecked_add(size as u64);
         checksum = checksum.wrapping_add(compute_checksum(&mpc_bus));
@@ -192,7 +194,7 @@ pub(super) fn setup_mptable(
             flags: mpspec::MPC_APIC_USABLE as u8,
             apicaddr: IOAPIC_START.0 as u32,
         };
-        mem.write_obj(mpc_ioapic, base_mp)
+        mem.write_slice(mpc_ioapic.as_bytes(), base_mp)
             .map_err(Error::WriteMpcIoapic)?;
         base_mp = base_mp.unchecked_add(size as u64);
         checksum = checksum.wrapping_add(compute_checksum(&mpc_ioapic));
@@ -209,7 +211,7 @@ pub(super) fn setup_mptable(
             dstapic: ioapicid,
             dstirq: i,
         };
-        mem.write_obj(mpc_intsrc, base_mp)
+        mem.write_slice(mpc_intsrc.as_bytes(), base_mp)
             .map_err(Error::WriteMpcIntsrc)?;
         base_mp = base_mp.unchecked_add(size as u64);
         checksum = checksum.wrapping_add(compute_checksum(&mpc_intsrc));
@@ -225,7 +227,7 @@ pub(super) fn setup_mptable(
             destapic: 0,
             destapiclint: 0,
         };
-        mem.write_obj(mpc_lintsrc, base_mp)
+        mem.write_slice(mpc_lintsrc.as_bytes(), base_mp)
             .map_err(Error::WriteMpcLintsrc)?;
         base_mp = base_mp.unchecked_add(size as u64);
         checksum = checksum.wrapping_add(compute_checksum(&mpc_lintsrc));
@@ -241,7 +243,7 @@ pub(super) fn setup_mptable(
             destapic: 0xFF, /* to all local APICs */
             destapiclint: 1,
         };
-        mem.write_obj(mpc_lintsrc, base_mp)
+        mem.write_slice(mpc_lintsrc.as_bytes(), base_mp)
             .map_err(Error::WriteMpcLintsrc)?;
         base_mp = base_mp.unchecked_add(size as u64);
         checksum = checksum.wrapping_add(compute_checksum(&mpc_lintsrc));
@@ -262,7 +264,7 @@ pub(super) fn setup_mptable(
         };
         checksum = checksum.wrapping_add(compute_checksum(&mpc_table));
         mpc_table.checksum = (!checksum).wrapping_add(1);
-        mem.write_obj(mpc_table, table_base)
+        mem.write_slice(mpc_table.as_bytes(), table_base)
             .map_err(Error::WriteMpcTable)?;
     }
 
@@ -271,8 +273,11 @@ pub(super) fn setup_mptable(
 
 #[cfg(test)]
 mod tests {
+    use vm_allocator::GuestMemory;
     use vm_memory::bitmap::BitmapSlice;
-    use vm_memory::{GuestUsize, VolatileMemoryError, VolatileSlice, WriteVolatile};
+    use vm_memory::{
+        GuestAddressSpace, GuestUsize, VolatileMemoryError, VolatileSlice, WriteVolatile,
+    };
 
     use super::*;
     use crate::layout::MPTABLE_START;
@@ -291,30 +296,35 @@ mod tests {
     #[test]
     fn bounds_check() {
         let num_cpus = 4;
-        let mem =
-            GuestMemoryMmap::from_ranges(&[(MPTABLE_START, compute_mp_size(num_cpus))]).unwrap();
+        let mem = GuestMemory::from_ranges(&[(MPTABLE_START, compute_mp_size(num_cpus))])
+            .unwrap()
+            .memory();
 
-        setup_mptable(MPTABLE_START, &mem, num_cpus, None).unwrap();
+        setup_mptable(MPTABLE_START, &*mem, num_cpus, None).unwrap();
     }
 
     #[test]
     fn bounds_check_fails() {
         let num_cpus = 4;
-        let mem = GuestMemoryMmap::from_ranges(&[(MPTABLE_START, compute_mp_size(num_cpus) - 1)])
-            .unwrap();
+        let mem = GuestMemory::from_ranges(&[(MPTABLE_START, compute_mp_size(num_cpus) - 1)])
+            .unwrap()
+            .memory();
 
-        setup_mptable(MPTABLE_START, &mem, num_cpus, None).unwrap_err();
+        setup_mptable(MPTABLE_START, &*mem, num_cpus, None).unwrap_err();
     }
 
     #[test]
     fn mpf_intel_checksum() {
         let num_cpus = 1;
-        let mem =
-            GuestMemoryMmap::from_ranges(&[(MPTABLE_START, compute_mp_size(num_cpus))]).unwrap();
+        let mem = GuestMemory::from_ranges(&[(MPTABLE_START, compute_mp_size(num_cpus))])
+            .unwrap()
+            .memory();
 
-        setup_mptable(MPTABLE_START, &mem, num_cpus, None).unwrap();
+        setup_mptable(MPTABLE_START, &*mem, num_cpus, None).unwrap();
 
-        let mpf_intel: mpspec::mpf_intel = mem.read_obj(MPTABLE_START).unwrap();
+        let mut mpf_intel = mpspec::mpf_intel::new_zeroed();
+        mem.read_slice(mpf_intel.as_mut_bytes(), MPTABLE_START)
+            .unwrap();
 
         assert_eq!(mpf_intel_compute_checksum(&mpf_intel), mpf_intel.checksum);
     }
@@ -322,14 +332,19 @@ mod tests {
     #[test]
     fn mpc_table_checksum() {
         let num_cpus = 4;
-        let mem =
-            GuestMemoryMmap::from_ranges(&[(MPTABLE_START, compute_mp_size(num_cpus))]).unwrap();
+        let mem = GuestMemory::from_ranges(&[(MPTABLE_START, compute_mp_size(num_cpus))])
+            .unwrap()
+            .memory();
 
-        setup_mptable(MPTABLE_START, &mem, num_cpus, None).unwrap();
+        setup_mptable(MPTABLE_START, &*mem, num_cpus, None).unwrap();
 
-        let mpf_intel: mpspec::mpf_intel = mem.read_obj(MPTABLE_START).unwrap();
+        let mut mpf_intel = mpspec::mpf_intel::new_zeroed();
+        mem.read_slice(mpf_intel.as_mut_bytes(), MPTABLE_START)
+            .unwrap();
         let mpc_offset = GuestAddress(mpf_intel.physptr as GuestUsize);
-        let mpc_table: mpspec::mpc_table = mem.read_obj(mpc_offset).unwrap();
+        let mut mpc_table = mpspec::mpc_table::new_zeroed();
+        mem.read_slice(mpc_table.as_mut_bytes(), mpc_offset)
+            .unwrap();
 
         struct Sum(u8);
         impl WriteVolatile for Sum {
@@ -356,18 +371,23 @@ mod tests {
 
     #[test]
     fn cpu_entry_count() {
-        let mem = GuestMemoryMmap::from_ranges(&[(
+        let mem = GuestMemory::from_ranges(&[(
             MPTABLE_START,
             compute_mp_size(MAX_SUPPORTED_CPUS_LEGACY),
         )])
-        .unwrap();
+        .unwrap()
+        .memory();
 
         for i in 0..MAX_SUPPORTED_CPUS_LEGACY {
-            setup_mptable(MPTABLE_START, &mem, i, None).unwrap();
+            setup_mptable(MPTABLE_START, &*mem, i, None).unwrap();
 
-            let mpf_intel: mpspec::mpf_intel = mem.read_obj(MPTABLE_START).unwrap();
+            let mut mpf_intel = mpspec::mpf_intel::new_zeroed();
+            mem.read_slice(mpf_intel.as_mut_bytes(), MPTABLE_START)
+                .unwrap();
             let mpc_offset = GuestAddress(mpf_intel.physptr as GuestUsize);
-            let mpc_table: mpspec::mpc_table = mem.read_obj(mpc_offset).unwrap();
+            let mut mpc_table = mpspec::mpc_table::new_zeroed();
+            mem.read_slice(mpc_table.as_mut_bytes(), mpc_offset)
+                .unwrap();
             let mpc_end = mpc_offset
                 .checked_add(mpc_table.length as GuestUsize)
                 .unwrap();
@@ -393,8 +413,10 @@ mod tests {
     #[test]
     fn cpu_entry_count_max() {
         let cpus = MAX_SUPPORTED_CPUS_LEGACY + 1;
-        let mem = GuestMemoryMmap::from_ranges(&[(MPTABLE_START, compute_mp_size(cpus))]).unwrap();
+        let mem = GuestMemory::from_ranges(&[(MPTABLE_START, compute_mp_size(cpus))])
+            .unwrap()
+            .memory();
 
-        setup_mptable(MPTABLE_START, &mem, cpus, None).unwrap();
+        setup_mptable(MPTABLE_START, &*mem, cpus, None).unwrap();
     }
 }

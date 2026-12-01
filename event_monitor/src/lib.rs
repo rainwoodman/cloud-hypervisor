@@ -7,7 +7,7 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fs::File;
 use std::os::unix::io::AsRawFd;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 use std::{fmt, io};
 
@@ -24,30 +24,38 @@ struct Event<'a> {
     properties: Option<&'a HashMap<Cow<'a, str>, Cow<'a, str>>>,
 }
 
+pub enum Message {
+    Event(String),
+    Shutdown,
+}
+
 pub struct Monitor {
-    pub rx: flume::Receiver<String>,
+    pub tx: mpsc::Sender<Message>,
+    pub rx: mpsc::Receiver<Message>,
     pub file: Option<File>,
-    pub broadcast: Vec<flume::Sender<Arc<String>>>,
+    pub broadcast: Vec<mpsc::Sender<Arc<String>>>,
 }
 
 impl Monitor {
-    pub fn new(rx: flume::Receiver<String>, file: Option<File>) -> Self {
+    pub fn new(file: Option<File>) -> Self {
+        let (tx, rx) = mpsc::channel();
         Self {
+            tx,
             rx,
             file,
             broadcast: vec![],
         }
     }
 
-    pub fn subscribe(&mut self) -> flume::Receiver<Arc<String>> {
-        let (tx, rx) = flume::unbounded();
+    pub fn subscribe(&mut self) -> mpsc::Receiver<Arc<String>> {
+        let (tx, rx) = mpsc::channel();
         self.broadcast.push(tx);
         rx
     }
 }
 
 struct MonitorHandle {
-    tx: flume::Sender<String>,
+    tx: mpsc::Sender<Message>,
     start: Instant,
 }
 
@@ -78,30 +86,14 @@ pub fn set_monitor(file: Option<File>) -> io::Result<Monitor> {
         set_file_nonblocking(file)?;
     }
 
-    let (tx, rx) = flume::unbounded();
-    let monitor = Monitor::new(rx, file);
+    let monitor = Monitor::new(file);
 
     MONITOR.get_or_init(|| MonitorHandle {
-        tx,
+        tx: monitor.tx.clone(),
         start: Instant::now(),
     });
 
     Ok(monitor)
-}
-
-struct PropertiesFormatter<'a>(&'a Option<&'a HashMap<Cow<'a, str>, Cow<'a, str>>>);
-impl<'a> fmt::Display for PropertiesFormatter<'a> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if let Some(map) = self.0 {
-            for (i, (key, value)) in map.iter().enumerate() {
-                if i > 0 {
-                    write!(f, ", ")?;
-                }
-                write!(f, "{key} = {value}")?;
-            }
-        }
-        Ok(())
-    }
 }
 
 pub fn event_log(source: &str, event: &str, properties: Option<&HashMap<Cow<str>, Cow<str>>>) {
@@ -112,7 +104,17 @@ pub fn event_log(source: &str, event: &str, properties: Option<&HashMap<Cow<str>
     // threads, making this function thread-safe.
     info!(
         "Event: source = {source} event = {event} {}",
-        PropertiesFormatter(&properties)
+        fmt::from_fn(|f| {
+            if let Some(map) = properties {
+                for (i, (key, value)) in map.iter().enumerate() {
+                    if i > 0 {
+                        write!(f, ", ")?;
+                    }
+                    write!(f, "{key} = {value}")?;
+                }
+            }
+            Ok(())
+        })
     );
     if let Some(monitor_handle) = MONITOR.get().as_ref() {
         let event = Event {
@@ -123,7 +125,7 @@ pub fn event_log(source: &str, event: &str, properties: Option<&HashMap<Cow<str>
         };
 
         if let Ok(event) = serde_json::to_string_pretty(&event) {
-            monitor_handle.tx.send(event).ok();
+            monitor_handle.tx.send(Message::Event(event)).ok();
         }
     }
 }

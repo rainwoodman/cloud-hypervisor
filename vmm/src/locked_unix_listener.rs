@@ -12,7 +12,7 @@
 
 use std::fs::{File, OpenOptions};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, RawFd};
-use std::os::unix::fs::FileTypeExt;
+use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::{fs, io};
@@ -32,6 +32,7 @@ pub(crate) enum LockedUnixListenerError {
     Io(#[source] io::Error),
 }
 
+#[derive(Debug)]
 struct SocketLock {
     _file: File,
     path: PathBuf,
@@ -39,22 +40,34 @@ struct SocketLock {
 
 impl SocketLock {
     fn acquire(socket_path: &Path) -> Result<Self, LockedUnixListenerError> {
-        let mut path = socket_path.to_path_buf().into_os_string();
-        path.push(".lock");
-        let path = PathBuf::from(path);
-        let file = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(&path)
-            .map_err(LockedUnixListenerError::Io)?;
+        let path = socket_path.with_added_extension("lock");
+        // Retry, as the previous owner may unlink the file between open() and lock.
+        loop {
+            let file = OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .write(true)
+                .open(&path)
+                .map_err(LockedUnixListenerError::Io)?;
 
-        match try_acquire_lock(&file, LockType::Write, LockGranularity::WholeFile) {
-            Ok(()) => Ok(Self { _file: file, path }),
-            Err(LockError::AlreadyLocked) => {
-                Err(LockedUnixListenerError::InUse(socket_path.to_path_buf()))
+            match try_acquire_lock(&file, LockType::Write, LockGranularity::WholeFile) {
+                Ok(()) => {}
+                Err(LockError::AlreadyLocked) => {
+                    return Err(LockedUnixListenerError::InUse(socket_path.to_path_buf()));
+                }
+                Err(LockError::Io(e)) => return Err(LockedUnixListenerError::Io(e)),
             }
-            Err(LockError::Io(e)) => Err(LockedUnixListenerError::Io(e)),
+
+            // A lock on a file that was unlinked meanwhile guards nothing.
+            let locked = file.metadata().map_err(LockedUnixListenerError::Io)?;
+            match fs::metadata(&path) {
+                Ok(current) if current.dev() == locked.dev() && current.ino() == locked.ino() => {
+                    return Ok(Self { _file: file, path });
+                }
+                Ok(_) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(LockedUnixListenerError::Io(e)),
+            }
         }
     }
 }
@@ -69,6 +82,7 @@ impl Drop for SocketLock {
 ///
 /// The lock is held for as long as the socket is bound and released by the
 /// kernel when the process exits, including on a crash.
+#[derive(Debug)]
 pub struct LockedUnixListener {
     listener: UnixListener,
     _lock: SocketLock,
@@ -131,6 +145,7 @@ impl Drop for LockedUnixListener {
 #[cfg(test)]
 mod tests {
     use std::os::unix::net::UnixStream;
+    use std::{assert_matches, thread};
 
     use vmm_sys_util::tempdir::TempDir;
 
@@ -161,10 +176,10 @@ mod tests {
 
         {
             let _socket = LockedUnixListener::bind(&path).unwrap();
-            assert!(matches!(
+            assert_matches!(
                 LockedUnixListener::bind(&path),
                 Err(LockedUnixListenerError::InUse(p)) if p == path
-            ));
+            );
         }
 
         // The guard has been dropped, so the path can be taken again.
@@ -172,12 +187,31 @@ mod tests {
     }
 
     #[test]
+    fn test_lock_is_not_held_on_an_unlinked_lock_file() {
+        let tmp_dir = TempDir::new_with_prefix("/tmp/locked-socket").unwrap();
+        let path = tmp_dir.as_path().join("test.sock");
+
+        // The lock file is unlinked on release, racing with the other open.
+        let contend = || {
+            for _ in 0..20_000 {
+                if let Ok(lock) = SocketLock::acquire(&path) {
+                    let locked = lock._file.metadata().unwrap();
+                    let current = fs::metadata(&lock.path).unwrap();
+                    assert_eq!((locked.dev(), locked.ino()), (current.dev(), current.ino()));
+                }
+            }
+        };
+        thread::scope(|s| {
+            s.spawn(contend);
+            s.spawn(contend);
+        });
+    }
+
+    #[test]
     fn test_drop_unlinks_the_socket_and_lock() {
         let tmp_dir = TempDir::new_with_prefix("/tmp/locked-socket").unwrap();
         let path = tmp_dir.as_path().join("test.sock");
-        let mut lock_path = path.clone().into_os_string();
-        lock_path.push(".lock");
-        let lock_path = PathBuf::from(lock_path);
+        let lock_path = path.with_added_extension("lock");
 
         {
             let _socket = LockedUnixListener::bind(&path).unwrap();
@@ -192,12 +226,10 @@ mod tests {
     fn test_failed_bind_unlinks_the_lock() {
         let tmp_dir = TempDir::new_with_prefix("/tmp/locked-socket").unwrap();
         let path = tmp_dir.as_path().join("test.sock");
-        let mut lock_path = path.clone().into_os_string();
-        lock_path.push(".lock");
-        let lock_path = PathBuf::from(lock_path);
+        let lock_path = path.with_added_extension("lock");
         fs::write(&path, "not a socket").unwrap();
 
-        assert!(LockedUnixListener::bind(&path).is_err());
+        LockedUnixListener::bind(&path).unwrap_err();
         assert!(!lock_path.exists());
     }
 

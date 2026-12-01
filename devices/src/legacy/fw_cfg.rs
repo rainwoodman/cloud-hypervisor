@@ -11,7 +11,6 @@
 //! https://cateee.net/lkddb/web-lkddb/FW_CFG_SYSFS.html
 //! No kernel requirement if above functionality is not required,
 //! only firmware must implement mechanism to interact with this fw_cfg device
-use std::cmp;
 use std::ffi::CString;
 use std::fs::File;
 #[cfg(target_arch = "x86_64")]
@@ -20,6 +19,7 @@ use std::io::{ErrorKind, Result};
 use std::mem::offset_of;
 use std::os::unix::fs::FileExt;
 use std::sync::{Arc, Barrier};
+use std::{cmp, result};
 
 use acpi_tables::rsdp::Rsdp;
 use acpi_tables::{Aml, AmlSink, aml};
@@ -27,13 +27,15 @@ use acpi_tables::{Aml, AmlSink, aml};
 use arch::x86_64::generate_e820_memory_map;
 use bitfield_struct::bitfield;
 #[cfg(target_arch = "x86_64")]
-use linux_loader::bootparam::boot_params;
+use linux_loader::bootparam::{boot_params, setup_header as SetupHeader};
 use log::{debug, error};
+use serde::{Deserialize, Serialize};
+use vm_allocator::GuestMemory;
 use vm_device::BusDevice;
 #[cfg(target_arch = "x86_64")]
-use vm_memory::ByteValued;
-use vm_memory::bitmap::AtomicBitmap;
-use vm_memory::{Bytes, GuestAddress, GuestAddressSpace, GuestMemoryAtomic, GuestMemoryMmap};
+use vm_memory::GuestMemoryBackend;
+use vm_memory::{Bytes, GuestAddress, GuestAddressSpace};
+use vm_migration::{Migratable, MigratableError, Pausable, Snapshot, Snapshottable, Transportable};
 use vmm_sys_util::sock_ctrl_msg::IntoIovec;
 use zerocopy::{FromBytes, FromZeros, Immutable, IntoBytes};
 
@@ -144,6 +146,15 @@ pub struct FwCfgItem {
     pub content: FwCfgContent,
 }
 
+pub const FW_CFG_SNAPSHOT_ID: &str = "__fw_cfg";
+
+#[derive(Default, Serialize, Deserialize)]
+pub struct FwCfgState {
+    selector: u16,
+    data_offset: u32,
+    dma_address: u64,
+}
+
 /// https://www.qemu.org/docs/master/specs/fw_cfg.html
 #[derive(Debug)]
 pub struct FwCfg {
@@ -152,7 +163,7 @@ pub struct FwCfg {
     dma_address: u64,
     items: Vec<FwCfgItem>,                           // 0x20 and above
     known_items: [FwCfgContent; FW_CFG_KNOWN_ITEMS], // 0x0 to 0x19
-    memory: GuestMemoryAtomic<GuestMemoryMmap<AtomicBitmap>>,
+    memory: GuestMemory,
 }
 
 #[repr(C)]
@@ -379,7 +390,8 @@ fn create_acpi_loader(acpi_table: AcpiTable) -> [FwCfgItem; 3] {
 }
 
 impl FwCfg {
-    pub fn new(memory: GuestMemoryAtomic<GuestMemoryMmap<AtomicBitmap>>) -> FwCfg {
+    pub fn new(memory: GuestMemory, state: Option<FwCfgState>) -> FwCfg {
+        let state = state.unwrap_or_default();
         const DEFAULT_ITEM: FwCfgContent = FwCfgContent::Slice(&[]);
         let mut known_items = [DEFAULT_ITEM; FW_CFG_KNOWN_ITEMS];
         known_items[FW_CFG_SIGNATURE as usize] = FwCfgContent::Slice(&FW_CFG_SIGNATURE_CONTENT);
@@ -388,9 +400,9 @@ impl FwCfg {
         known_items[FW_CFG_FILE_DIR as usize] = FwCfgContent::Bytes(file_buf);
 
         FwCfg {
-            selector: 0,
-            data_offset: 0,
-            dma_address: 0,
+            selector: state.selector,
+            data_offset: state.data_offset,
+            dma_address: state.dma_address,
             items: vec![],
             known_items,
             memory,
@@ -427,9 +439,9 @@ impl FwCfg {
     }
 
     #[cfg(target_arch = "x86_64")]
-    pub fn add_e820(
+    pub fn add_e820<M: GuestMemoryBackend>(
         &mut self,
-        boot_memory: &GuestMemoryMmap<AtomicBitmap>,
+        boot_memory: &M,
         kvm_sev_snp_enabled: bool,
     ) -> Result<()> {
         let mut entries = generate_e820_memory_map(boot_memory).map_err(Error::other)?;
@@ -576,7 +588,7 @@ impl FwCfg {
         }
         if let Err(e) = self.memory.memory().write_slice(
             &access_resp.0.to_be_bytes(),
-            GuestAddress(dma_address + core::mem::offset_of!(FwCfgDmaAccess, control_be) as u64),
+            GuestAddress(dma_address + offset_of!(FwCfgDmaAccess, control_be) as u64),
         ) {
             error!("fw_cfg: finishing dma: {e:?}");
         }
@@ -586,21 +598,22 @@ impl FwCfg {
     pub fn add_kernel_data(&mut self, file: &File, kvm_sev_snp_enabled: bool) -> Result<()> {
         let mut buffer = vec![0u8; size_of::<boot_params>()];
         file.read_exact_at(&mut buffer, 0)?;
-        let bp = boot_params::from_mut_slice(&mut buffer).unwrap();
+        let setup_sects = offset_of!(boot_params, hdr) + offset_of!(SetupHeader, setup_sects);
+        let type_of_loader = offset_of!(boot_params, hdr) + offset_of!(SetupHeader, type_of_loader);
         // For SEV-SNP guests on KVM, don't modify the kernel header so the
         // bytes sent via fw_cfg match what the VMM hashes for the launch digest.
         // The guest firmware handles these fields itself.
         if !kvm_sev_snp_enabled {
-            if bp.hdr.setup_sects == 0 {
-                bp.hdr.setup_sects = 4;
+            if buffer[setup_sects] == 0 {
+                buffer[setup_sects] = 4;
             }
-            bp.hdr.type_of_loader = 0xff;
+            buffer[type_of_loader] = 0xff;
         }
         let kernel_start = {
-            let sects = if bp.hdr.setup_sects == 0 {
+            let sects = if buffer[setup_sects] == 0 {
                 4
             } else {
-                bp.hdr.setup_sects
+                buffer[setup_sects]
             };
             (sects as usize + 1) * 512
         };
@@ -669,8 +682,6 @@ impl FwCfg {
     }
 
     fn read_content(content: &FwCfgContent, offset: u32, data: &mut [u8]) -> Result<()> {
-        // Zero fill rather than the usual 0xff fill for QEMU compatibility
-        data.fill(0);
         let start = offset as usize;
         let end = start + data.len();
         match content {
@@ -705,6 +716,24 @@ impl FwCfg {
         }
     }
 }
+
+impl Snapshottable for FwCfg {
+    fn id(&self) -> String {
+        FW_CFG_SNAPSHOT_ID.to_string()
+    }
+
+    fn snapshot(&mut self) -> result::Result<Snapshot, MigratableError> {
+        Snapshot::new_from_state(&FwCfgState {
+            selector: self.selector,
+            data_offset: self.data_offset,
+            dma_address: self.dma_address,
+        })
+    }
+}
+
+impl Pausable for FwCfg {}
+impl Transportable for FwCfg {}
+impl Migratable for FwCfg {}
 
 impl Aml for FwCfg {
     fn to_aml_bytes(&self, sink: &mut dyn AmlSink) {
@@ -812,17 +841,64 @@ mod tests {
     use std::ffi::CString;
     use std::io::Write;
 
+    use vm_memory::GuestMemoryBackend;
     use vmm_sys_util::tempfile::TempFile;
 
     use super::*;
+
+    /// Selects `key` with the correct byte order
+    fn select(fw_cfg: &mut FwCfg, key: u16) {
+        #[cfg(target_arch = "x86_64")] // port IO -> little endian
+        let key = key.to_le_bytes();
+        #[cfg(target_arch = "aarch64")] // MMIO -> big endian
+        let key = key.to_be_bytes();
+        fw_cfg.write(0, FW_CFG_SELECTOR_OFFSET, &key);
+    }
+
+    #[test]
+    fn restore_continues_selected_file_and_partial_dma_address() {
+        let memory = GuestMemory::from_ranges(&[(GuestAddress(0), 0x1000)]).unwrap();
+        let file = TempFile::new().unwrap();
+        file.as_file().write_all(b"abcdef").unwrap();
+        let mut fw_cfg = FwCfg::new(memory.clone(), None);
+        fw_cfg
+            .add_item(FwCfgItem {
+                name: "test".into(),
+                content: FwCfgContent::File(1, file.as_file().try_clone().unwrap()),
+            })
+            .unwrap();
+        select(&mut fw_cfg, FW_CFG_FILE_FIRST);
+        let mut data = [0; 2];
+        fw_cfg.read(0, FW_CFG_DATA_OFFSET, &mut data);
+        assert_eq!(&data, b"bc");
+        fw_cfg.write(0, FW_CFG_DMA_HI_OFFSET, &0x1234u32.to_be_bytes());
+
+        let state = fw_cfg.snapshot().unwrap().to_state().unwrap();
+        let mut restored = FwCfg::new(memory, Some(state));
+        restored
+            .add_item(FwCfgItem {
+                name: "test".into(),
+                content: FwCfgContent::File(1, file.as_file().try_clone().unwrap()),
+            })
+            .unwrap();
+        restored.read(0, FW_CFG_DATA_OFFSET, &mut data);
+        assert_eq!(&data, b"de");
+        let mut address = [0; 4];
+        restored.read(0, FW_CFG_DMA_HI_OFFSET, &mut address);
+        assert_eq!(u32::from_be_bytes(address), 0x1234);
+        select(&mut restored, FW_CFG_SIGNATURE);
+        let mut signature = [0; 4];
+        restored.read(0, FW_CFG_DATA_OFFSET, &mut signature);
+        assert_eq!(&signature, b"QEMU");
+    }
 
     #[test]
     #[cfg(target_arch = "x86_64")]
     fn test_stage0_reserved_only_for_sev_snp() {
         for sev_snp in [false, true] {
-            let gm = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 2 << 20)]).unwrap();
-            let mut fw_cfg = FwCfg::new(GuestMemoryAtomic::new(gm.clone()));
-            fw_cfg.add_e820(&gm, sev_snp).unwrap();
+            let gm = GuestMemory::from_ranges(&[(GuestAddress(0), 2 << 20)]).unwrap();
+            let mut fw_cfg = FwCfg::new(gm.clone(), None);
+            fw_cfg.add_e820(&*gm.memory(), sev_snp).unwrap();
 
             let FwCfgContent::Bytes(bytes) = &fw_cfg.items[0].content else {
                 panic!("Expected an E820 file");
@@ -832,8 +908,8 @@ mod tests {
                 .0
                 .iter()
                 .any(|entry| {
-                    u64::from_le_bytes(entry[0..8].try_into().unwrap()) == STAGE0_START_ADDRESS.0
-                        && u64::from_le_bytes(entry[8..16].try_into().unwrap())
+                    u64::from_le_bytes(*entry[0..8].as_array().unwrap()) == STAGE0_START_ADDRESS.0
+                        && u64::from_le_bytes(*entry[8..16].as_array().unwrap())
                             == STAGE0_SIZE as u64
                 });
             assert_eq!(has_stage0, sev_snp);
@@ -843,18 +919,18 @@ mod tests {
     #[test]
     #[cfg(target_arch = "x86_64")]
     fn test_e820_matches_boot_map_and_reserves_stage0_only_for_sev_snp() {
-        let gm = GuestMemoryMmap::from_ranges(&[
+        let gm = GuestMemory::from_ranges(&[
             (GuestAddress(0), 2 << 20),
             (GuestAddress(1 << 32), 2 << 20),
         ])
         .unwrap();
-        let boot_entries = arch::x86_64::generate_e820_memory_map(&gm).unwrap();
+        let boot_entries = arch::x86_64::generate_e820_memory_map(&*gm.memory()).unwrap();
 
         for sev_snp in [false, true] {
-            let mut fw_cfg = FwCfg::new(GuestMemoryAtomic::new(gm.clone()));
+            let mut fw_cfg = FwCfg::new(gm.clone(), None);
             // Noncontiguous boot RAM must be represented without inferring
             // its layout from the configured total memory size.
-            fw_cfg.add_e820(&gm, sev_snp).unwrap();
+            fw_cfg.add_e820(&*gm.memory(), sev_snp).unwrap();
 
             let FwCfgContent::Bytes(bytes) = &fw_cfg
                 .items
@@ -871,9 +947,9 @@ mod tests {
                 .iter()
                 .map(|entry| {
                     (
-                        u64::from_le_bytes(entry[0..8].try_into().unwrap()),
-                        u64::from_le_bytes(entry[8..16].try_into().unwrap()),
-                        u32::from_le_bytes(entry[16..20].try_into().unwrap()),
+                        u64::from_le_bytes(*entry[0..8].as_array().unwrap()),
+                        u64::from_le_bytes(*entry[8..16].as_array().unwrap()),
+                        u32::from_le_bytes(*entry[16..20].as_array().unwrap()),
                     )
                 })
                 .collect();
@@ -889,16 +965,14 @@ mod tests {
 
     #[test]
     fn test_signature() {
-        let gm = GuestMemoryAtomic::new(
-            GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 2 << 20)]).unwrap(),
-        );
+        let gm = GuestMemory::from_ranges(&[(GuestAddress(0), 2 << 20)]).unwrap();
 
-        let mut fw_cfg = FwCfg::new(gm);
+        let mut fw_cfg = FwCfg::new(gm, None);
 
         let mut data = vec![0u8];
 
         let mut sig_iter = FW_CFG_SIGNATURE_CONTENT.into_iter();
-        fw_cfg.write(0, FW_CFG_SELECTOR_OFFSET, &[FW_CFG_SIGNATURE as u8, 0]);
+        select(&mut fw_cfg, FW_CFG_SIGNATURE);
         loop {
             if let Some(char) = sig_iter.next() {
                 fw_cfg.read(0, FW_CFG_DATA_OFFSET, &mut data);
@@ -911,11 +985,9 @@ mod tests {
 
     #[test]
     fn test_kernel_cmdline() {
-        let gm = GuestMemoryAtomic::new(
-            GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 2 << 20)]).unwrap(),
-        );
+        let gm = GuestMemory::from_ranges(&[(GuestAddress(0), 2 << 20)]).unwrap();
 
-        let mut fw_cfg = FwCfg::new(gm);
+        let mut fw_cfg = FwCfg::new(gm, None);
 
         let cmdline = *b"cmdline\0";
 
@@ -924,7 +996,7 @@ mod tests {
         let mut data = vec![0u8];
 
         let mut cmdline_iter = cmdline.into_iter();
-        fw_cfg.write(0, FW_CFG_SELECTOR_OFFSET, &[FW_CFG_CMDLINE_DATA as u8, 0]);
+        select(&mut fw_cfg, FW_CFG_CMDLINE_DATA);
         loop {
             if let Some(char) = cmdline_iter.next() {
                 fw_cfg.read(0, FW_CFG_DATA_OFFSET, &mut data);
@@ -938,10 +1010,8 @@ mod tests {
     #[test]
     #[cfg(target_arch = "aarch64")]
     fn test_kernel_data() {
-        let gm = GuestMemoryAtomic::new(
-            GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 2 << 20)]).unwrap(),
-        );
-        let mut fw_cfg = FwCfg::new(gm);
+        let gm = GuestMemory::from_ranges(&[(GuestAddress(0), 2 << 20)]).unwrap();
+        let mut fw_cfg = FwCfg::new(gm, None);
         let kernel = b"test kernel image";
         let temp = TempFile::new().unwrap();
         temp.as_file().write_all(kernel).unwrap();
@@ -949,7 +1019,7 @@ mod tests {
         fw_cfg.add_kernel_data(temp.as_file()).unwrap();
 
         let mut size = [0u8; size_of::<u32>()];
-        fw_cfg.write(0, FW_CFG_SELECTOR_OFFSET, &FW_CFG_KERNEL_SIZE.to_be_bytes());
+        select(&mut fw_cfg, FW_CFG_KERNEL_SIZE);
         fw_cfg.read(0, FW_CFG_DATA_OFFSET, &mut size);
         assert_eq!(u32::from_le_bytes(size), kernel.len() as u32);
 
@@ -961,11 +1031,9 @@ mod tests {
 
     #[test]
     fn test_initram_fs() {
-        let gm = GuestMemoryAtomic::new(
-            GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 2 << 20)]).unwrap(),
-        );
+        let gm = GuestMemory::from_ranges(&[(GuestAddress(0), 2 << 20)]).unwrap();
 
-        let mut fw_cfg = FwCfg::new(gm);
+        let mut fw_cfg = FwCfg::new(gm, None);
 
         let temp = TempFile::new().unwrap();
         let mut temp_file = temp.as_file();
@@ -978,7 +1046,7 @@ mod tests {
         let mut data = vec![0u8];
 
         let mut initram_iter = (*initram_content).into_iter();
-        fw_cfg.write(0, FW_CFG_SELECTOR_OFFSET, &[FW_CFG_INITRD_DATA as u8, 0]);
+        select(&mut fw_cfg, FW_CFG_INITRD_DATA);
         loop {
             if let Some(char) = initram_iter.next() {
                 fw_cfg.read(0, FW_CFG_DATA_OFFSET, &mut data);
@@ -991,11 +1059,9 @@ mod tests {
 
     #[test]
     fn test_string_item() {
-        let gm = GuestMemoryAtomic::new(
-            GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 2 << 20)]).unwrap(),
-        );
+        let gm = GuestMemory::from_ranges(&[(GuestAddress(0), 2 << 20)]).unwrap();
 
-        let mut fw_cfg = FwCfg::new(gm);
+        let mut fw_cfg = FwCfg::new(gm, None);
 
         // Simulate OVMF X-PciMmio64Mb string item for GPU CC passthrough
         let item = FwCfgItem {
@@ -1008,7 +1074,7 @@ mod tests {
         let mut data = vec![0u8];
 
         // Select the first file item (FW_CFG_FILE_FIRST = 0x20)
-        fw_cfg.write(0, FW_CFG_SELECTOR_OFFSET, &[FW_CFG_FILE_FIRST as u8, 0]);
+        select(&mut fw_cfg, FW_CFG_FILE_FIRST);
         for &byte in expected.iter() {
             fw_cfg.read(0, FW_CFG_DATA_OFFSET, &mut data);
             assert_eq!(data[0], byte);
@@ -1025,8 +1091,7 @@ mod tests {
 
         let mem_size = 0x1000;
         let load_addr = GuestAddress(0x1000);
-        let mem: GuestMemoryMmap<AtomicBitmap> =
-            GuestMemoryMmap::from_ranges(&[(load_addr, mem_size)]).unwrap();
+        let mem = GuestMemory::from_ranges(&[(load_addr, mem_size)]).unwrap();
 
         // Note: In firmware we would just allocate FwCfgDmaAccess struct
         // and use address of struct (&) as dma address
@@ -1048,14 +1113,14 @@ mod tests {
         let address_bytes = access_address.0.to_be_bytes();
         #[cfg(target_arch = "x86_64")]
         // Note: address is big endian.
-        let dma_hi: [u8; 4] = address_bytes[0..4].try_into().unwrap();
+        let dma_hi: [u8; 4] = *address_bytes[0..4].as_array().unwrap();
         #[cfg(target_arch = "x86_64")]
-        let dma_lo: [u8; 4] = address_bytes[4..8].try_into().unwrap();
+        let dma_lo: [u8; 4] = *address_bytes[4..8].as_array().unwrap();
 
         // writing the FwCfgDmaAccess to mem (this would just be self.dma_access.as_ref() in guest)
-        let _ = mem.write(access.as_mut_bytes(), access_address);
-        let mem_m = GuestMemoryAtomic::new(mem.clone());
-        let mut fw_cfg = FwCfg::new(mem_m);
+        let _ = mem.memory().write(access.as_mut_bytes(), access_address);
+        let mem_m = mem.clone();
+        let mut fw_cfg = FwCfg::new(mem_m, None);
         let cfg_item = FwCfgItem {
             name: "code".to_string(),
             content,
@@ -1064,7 +1129,7 @@ mod tests {
 
         let mut data = [0u8; 12];
 
-        let _ = mem.read(&mut data, GuestAddress(code_address));
+        let _ = mem.memory().read(&mut data, GuestAddress(code_address));
         assert_ne!(data, code);
 
         #[cfg(target_arch = "aarch64")]
@@ -1078,7 +1143,7 @@ mod tests {
             fw_cfg.write(0, FW_CFG_DMA_HI_OFFSET, &dma_hi);
             fw_cfg.write(0, FW_CFG_DMA_LO_OFFSET, &dma_lo);
         }
-        let _ = mem.read(&mut data, GuestAddress(code_address));
+        let _ = mem.memory().read(&mut data, GuestAddress(code_address));
         assert_eq!(data, code);
     }
 
@@ -1095,9 +1160,9 @@ mod tests {
     const DMA_DESCRIPTOR: GuestAddress = GuestAddress(0x1000);
     const DMA_BUFFER: GuestAddress = GuestAddress(0x1800);
 
-    fn run_dma(
+    fn run_dma<M: GuestMemoryBackend>(
         fw_cfg: &mut FwCfg,
-        mem: &GuestMemoryMmap<AtomicBitmap>,
+        mem: &M,
         control: AccessControl,
         len: u32,
     ) -> u32 {
@@ -1120,7 +1185,7 @@ mod tests {
         u32::from_be_bytes(status)
     }
 
-    fn dma_buffer(mem: &GuestMemoryMmap<AtomicBitmap>, len: usize) -> Vec<u8> {
+    fn dma_buffer<M: GuestMemoryBackend>(mem: &M, len: usize) -> Vec<u8> {
         let mut data = vec![0u8; len];
         mem.read(&mut data, DMA_BUFFER).unwrap();
         data
@@ -1128,9 +1193,9 @@ mod tests {
 
     #[test]
     fn test_dma_select_and_skip() {
-        let mem: GuestMemoryMmap<AtomicBitmap> =
-            GuestMemoryMmap::from_ranges(&[(DMA_DESCRIPTOR, 0x1000)]).unwrap();
-        let mut fw_cfg = FwCfg::new(GuestMemoryAtomic::new(mem.clone()));
+        let mem = GuestMemory::from_ranges(&[(DMA_DESCRIPTOR, 0x1000)]).unwrap();
+        let mut fw_cfg = FwCfg::new(mem.clone(), None);
+        let mem = mem.memory();
         let item_a = FW_CFG_FILE_FIRST;
         let item_b = FW_CFG_FILE_FIRST + 1;
         for (name, data) in [
@@ -1157,36 +1222,36 @@ mod tests {
         fw_cfg.write(0, FW_CFG_SELECTOR_OFFSET, &item_a.to_le_bytes());
 
         assert_eq!(
-            run_dma(&mut fw_cfg, &mem, select(item_b).with_read(true), 4),
+            run_dma(&mut fw_cfg, &*mem, select(item_b).with_read(true), 4),
             0
         );
-        assert_eq!(dma_buffer(&mem, 4), [11, 12, 13, 14]);
+        assert_eq!(dma_buffer(&*mem, 4), [11, 12, 13, 14]);
 
-        assert_eq!(run_dma(&mut fw_cfg, &mem, skip, 2), 0);
-        assert_eq!(run_dma(&mut fw_cfg, &mem, read, 2), 0);
-        assert_eq!(dma_buffer(&mem, 2), [17, 18]);
+        assert_eq!(run_dma(&mut fw_cfg, &*mem, skip, 2), 0);
+        assert_eq!(run_dma(&mut fw_cfg, &*mem, read, 2), 0);
+        assert_eq!(dma_buffer(&*mem, 2), [17, 18]);
 
         assert_eq!(
-            run_dma(&mut fw_cfg, &mem, select(item_b).with_read(true), 2),
+            run_dma(&mut fw_cfg, &*mem, select(item_b).with_read(true), 2),
             0
         );
-        assert_eq!(dma_buffer(&mem, 2), [11, 12]);
+        assert_eq!(dma_buffer(&*mem, 2), [11, 12]);
 
-        assert_eq!(run_dma(&mut fw_cfg, &mem, skip, u32::MAX), 0);
+        assert_eq!(run_dma(&mut fw_cfg, &*mem, skip, u32::MAX), 0);
         assert_eq!(fw_cfg.data_offset, 8);
 
-        assert_eq!(run_dma(&mut fw_cfg, &mem, select(item_a), 0), 0);
-        assert_eq!(run_dma(&mut fw_cfg, &mem, read, 3), 0);
-        assert_eq!(dma_buffer(&mem, 3), [1, 2, 3]);
+        assert_eq!(run_dma(&mut fw_cfg, &*mem, select(item_a), 0), 0);
+        assert_eq!(run_dma(&mut fw_cfg, &*mem, read, 3), 0);
+        assert_eq!(dma_buffer(&*mem, 3), [1, 2, 3]);
 
-        assert_eq!(run_dma(&mut fw_cfg, &mem, write, 1), error);
+        assert_eq!(run_dma(&mut fw_cfg, &*mem, write, 1), error);
     }
 
     #[test]
     fn test_dma_truncated_file() {
-        let mem: GuestMemoryMmap<AtomicBitmap> =
-            GuestMemoryMmap::from_ranges(&[(DMA_DESCRIPTOR, 0x1000)]).unwrap();
-        let mut fw_cfg = FwCfg::new(GuestMemoryAtomic::new(mem.clone()));
+        let mem = GuestMemory::from_ranges(&[(DMA_DESCRIPTOR, 0x1000)]).unwrap();
+        let mut fw_cfg = FwCfg::new(mem.clone(), None);
+        let mem = mem.memory();
         let temp = TempFile::new().unwrap();
         let file = temp.as_file();
         file.set_len(16).unwrap();
@@ -1205,16 +1270,16 @@ mod tests {
         let skip = select.with_skip(true);
         let read = select.with_read(true);
         let error = AccessControl::new().with_error(true).0;
-        assert_eq!(run_dma(&mut fw_cfg, &mem, skip, 4), 0);
+        assert_eq!(run_dma(&mut fw_cfg, &*mem, skip, 4), 0);
         assert_eq!(fw_cfg.data_offset, 0);
-        assert_eq!(run_dma(&mut fw_cfg, &mem, read, 4), error);
+        assert_eq!(run_dma(&mut fw_cfg, &*mem, read, 4), error);
     }
 
     #[test]
     fn test_dma_skip_after_truncation_keeps_offset() {
-        let mem: GuestMemoryMmap<AtomicBitmap> =
-            GuestMemoryMmap::from_ranges(&[(DMA_DESCRIPTOR, 0x1000)]).unwrap();
-        let mut fw_cfg = FwCfg::new(GuestMemoryAtomic::new(mem.clone()));
+        let mem = GuestMemory::from_ranges(&[(DMA_DESCRIPTOR, 0x1000)]).unwrap();
+        let mut fw_cfg = FwCfg::new(mem.clone(), None);
+        let mem = mem.memory();
         let temp = TempFile::new().unwrap();
         let file = temp.as_file();
         file.set_len(8).unwrap();
@@ -1229,11 +1294,11 @@ mod tests {
         let select = AccessControl::new()
             .with_select(true)
             .with_selector(FW_CFG_FILE_FIRST);
-        assert_eq!(run_dma(&mut fw_cfg, &mem, select.with_read(true), 6), 0);
+        assert_eq!(run_dma(&mut fw_cfg, &*mem, select.with_read(true), 6), 0);
         file.set_len(4).unwrap();
         let skip = AccessControl::new().with_skip(true);
-        assert_eq!(run_dma(&mut fw_cfg, &mem, skip, 0), 0);
-        assert_eq!(run_dma(&mut fw_cfg, &mem, skip, 2), 0);
+        assert_eq!(run_dma(&mut fw_cfg, &*mem, skip, 0), 0);
+        assert_eq!(run_dma(&mut fw_cfg, &*mem, skip, 2), 0);
         assert_eq!(fw_cfg.data_offset, 6);
     }
 }

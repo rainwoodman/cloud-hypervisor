@@ -7,7 +7,6 @@
 use std::sync::{Arc, Mutex};
 use std::{mem, result};
 
-use byteorder::{ByteOrder, LittleEndian};
 use log::{debug, info, warn};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -21,6 +20,7 @@ use crate::device::BarReprogrammingParams;
 const NUM_CONFIGURATION_REGISTERS: usize = 1024;
 
 pub(crate) const COMMAND_REG: usize = 1;
+pub(crate) const COMMAND_REG_IO_SPACE_MASK: u32 = 0x0000_0001;
 pub(crate) const COMMAND_REG_MEMORY_SPACE_MASK: u32 = 0x0000_0002;
 const STATUS_REG: usize = 1;
 const STATUS_REG_CAPABILITIES_USED_MASK: u32 = 0x0010_0000;
@@ -489,17 +489,11 @@ struct PciBar {
 
 /// A register map of a PCI configuration space omitting zeroed registers
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(untagged)]
-enum PciConfigurationRegisterState {
-    Sparse(Vec<(u16 /* idx */, u32 /* value */)>),
-    // Only deserialized, never produced.
-    #[deprecated = "CH version v53 is the last to produce this"]
-    Linear(Vec<u32>),
-}
+struct PciConfigurationRegisterState(Vec<(u16 /* idx */, u32 /* value */)>);
 
 impl From<&[u32; NUM_CONFIGURATION_REGISTERS]> for PciConfigurationRegisterState {
     fn from(registers: &[u32; NUM_CONFIGURATION_REGISTERS]) -> Self {
-        let vec = registers
+        let state = registers
             .iter()
             .enumerate()
             .filter(|(_, value)| **value != 0)
@@ -510,25 +504,19 @@ impl From<&[u32; NUM_CONFIGURATION_REGISTERS]> for PciConfigurationRegisterState
                 )
             })
             .collect();
-        Self::Sparse(vec)
+        Self(state)
     }
 }
 
 impl From<PciConfigurationRegisterState> for Vec<u32> {
-    fn from(value: PciConfigurationRegisterState) -> Self {
-        match value {
-            PciConfigurationRegisterState::Sparse(sparse_vec) => {
-                let mut vec = vec![0; NUM_CONFIGURATION_REGISTERS];
-                for (idx, val) in sparse_vec {
-                    let idx = usize::from(idx);
-                    assert!(idx < NUM_CONFIGURATION_REGISTERS);
-                    vec[idx] = val;
-                }
-                vec
-            }
-            #[expect(deprecated)]
-            PciConfigurationRegisterState::Linear(vec) => vec,
+    fn from(state: PciConfigurationRegisterState) -> Self {
+        let mut vec = vec![0; NUM_CONFIGURATION_REGISTERS];
+        for (idx, val) in state.0 {
+            let idx = usize::from(idx);
+            assert!(idx < NUM_CONFIGURATION_REGISTERS);
+            vec[idx] = val;
         }
+        vec
     }
 }
 
@@ -635,10 +623,6 @@ pub enum Error {
     CapabilityEmpty,
     #[error("Capability of size {0} doesn't fit")]
     CapabilitySpaceFull(usize),
-    #[error("Failed to decode 32-bit BAR size")]
-    Decode32BarSize,
-    #[error("Failed to decode 64-bit BAR size")]
-    Decode64BarSize,
     #[error("Failed to encode 32-bit BAR size")]
     Encode32BarSize,
     #[error("Failed to encode 64-bit BAR size")]
@@ -774,7 +758,29 @@ impl PciConfiguration {
             }
             p.bar_idx.is_some()
         });
+
+        for param in mem::take(&mut self.pending_bar_reprogram) {
+            self.enqueue_bar_reprogramming(param);
+        }
+
         self
+    }
+
+    fn enqueue_bar_reprogramming(&mut self, param: BarReprogrammingParams) {
+        if let Some(idx) = self
+            .pending_bar_reprogram
+            .iter()
+            .position(|pending| pending.bar_idx == param.bar_idx)
+        {
+            // The mapping is still at the first old_base while decoding is
+            // disabled. Only the most recent destination needs to be applied.
+            self.pending_bar_reprogram[idx].new_base = param.new_base;
+            if self.pending_bar_reprogram[idx].old_base == param.new_base {
+                self.pending_bar_reprogram.remove(idx);
+            }
+        } else if param.old_base != param.new_base {
+            self.pending_bar_reprogram.push(param);
+        }
     }
 
     fn find_bar_idx_by_addr(&self, base_addr: u64, region_type: PciBarRegionType) -> Option<usize> {
@@ -930,7 +936,7 @@ impl PciConfiguration {
                     encode_64_bits_bar_size(config.size).ok_or(Error::Encode64BarSize)?;
 
                 self.registers[reg_idx + 1] = (config.addr >> 32) as u32;
-                self.writable_bits[reg_idx + 1] = 0xffff_ffff;
+                self.writable_bits[reg_idx + 1] = !((config.size - 1) >> 32) as u32;
                 self.bars[bar_idx + 1].addr = self.registers[reg_idx + 1];
                 self.bars[bar_idx].size = bar_size_lo;
                 self.bars[bar_idx + 1].size = bar_size_hi;
@@ -945,6 +951,7 @@ impl PciConfiguration {
             ),
             PciBarRegionType::IoRegion => (BAR_IO_ADDR_MASK, config.region_type as u32),
         };
+        let mask = mask & !(config.size - 1) as u32;
 
         self.registers[reg_idx] = ((config.addr as u32) & mask) | lower_bits;
         self.writable_bits[reg_idx] = mask;
@@ -982,7 +989,7 @@ impl PciConfiguration {
         }
 
         self.registers[reg_idx] = (config.addr as u32) | active;
-        self.writable_bits[reg_idx] = ROM_BAR_ADDR_MASK;
+        self.writable_bits[reg_idx] = ROM_BAR_ADDR_MASK & !(config.size - 1) as u32;
         self.rom_bar_addr = self.registers[reg_idx];
         self.rom_bar_size =
             encode_32_bits_bar_size(config.size as u32).ok_or(Error::Encode32BarSize)?;
@@ -1000,7 +1007,7 @@ impl PciConfiguration {
         if let Some(bar_type) = self.bars[bar_num].r#type
             && bar_type == PciBarRegionType::Memory64BitRegion
         {
-            addr |= u64::from(self.bars[bar_num + 1].addr) << 32;
+            addr |= u64::from(self.bars[bar_num + 1].addr & self.writable_bits[bar_idx + 1]) << 32;
         }
 
         addr
@@ -1069,16 +1076,27 @@ impl PciConfiguration {
         if let Some(msix_cap_reg_idx) = self.msix_cap_reg_idx
             && let Some(msix_config) = &self.msix_config
         {
-            if msix_cap_reg_idx == reg_idx && offset == 2 && data.len() == 2 {
+            if msix_cap_reg_idx == reg_idx
+                && offset == 2
+                && let Some(&data) = data.as_array::<2>()
+            {
                 msix_config
                     .lock()
                     .unwrap()
-                    .set_msg_ctl(LittleEndian::read_u16(data));
-            } else if msix_cap_reg_idx == reg_idx && offset == 0 && data.len() == 4 {
+                    .set_msg_ctl(u16::from_le_bytes(data));
+            } else if msix_cap_reg_idx == reg_idx
+                && offset == 0
+                && let Some(&data) = data.as_array::<4>()
+            {
                 msix_config
                     .lock()
                     .unwrap()
-                    .set_msg_ctl((LittleEndian::read_u32(data) >> 16) as u16);
+                    .set_msg_ctl((u32::from_le_bytes(data) >> 16) as u16);
+            } else if msix_cap_reg_idx == reg_idx && offset == 3 && data.len() == 1 {
+                msix_config
+                    .lock()
+                    .unwrap()
+                    .set_msg_ctl(u16::from(data[0]) << 8);
             }
         }
 
@@ -1088,32 +1106,50 @@ impl PciConfiguration {
                 reg_idx * 4 + offset as usize,
                 u16::from(data[0]) | (u16::from(data[1]) << 8),
             ),
-            4 => self.write_reg(reg_idx, LittleEndian::read_u32(data)),
+            4 => self.write_reg(
+                reg_idx,
+                u32::from_le_bytes(*data.as_array().expect("data should be 4 bytes")),
+            ),
             _ => (),
         }
 
         if let Some(param) = self.detect_bar_reprogramming(reg_idx, data) {
-            self.pending_bar_reprogram.push(param);
+            self.enqueue_bar_reprogramming(param);
         }
 
+        self.drain_pending_bar_reprogram()
+    }
+
+    // Return the pending BAR moves whose address space decoding is enabled
+    pub(crate) fn drain_pending_bar_reprogram(&mut self) -> Vec<BarReprogrammingParams> {
+        if self.pending_bar_reprogram.is_empty() {
+            return Vec::new();
+        }
+
+        let command = self.read_config_register(COMMAND_REG);
+        let (ready, pending): (Vec<_>, Vec<_>) = mem::take(&mut self.pending_bar_reprogram)
+            .into_iter()
+            .partition(|param| {
+                let decode = if param.region_type == PciBarRegionType::IoRegion {
+                    COMMAND_REG_IO_SPACE_MASK
+                } else {
+                    COMMAND_REG_MEMORY_SPACE_MASK
+                };
+                command & decode == decode
+            });
+        self.pending_bar_reprogram = pending;
+
+        if !ready.is_empty() {
+            info!("BAR reprogramming parameter is returned: {ready:x?}");
+        }
         if !self.pending_bar_reprogram.is_empty() {
-            // Return bar reprogramming only if the MSE bit is enabled;
-            if self.read_config_register(COMMAND_REG) & COMMAND_REG_MEMORY_SPACE_MASK
-                == COMMAND_REG_MEMORY_SPACE_MASK
-            {
-                info!(
-                    "BAR reprogramming parameter is returned: {:x?}",
-                    self.pending_bar_reprogram
-                );
-                return mem::take(&mut self.pending_bar_reprogram);
-            }
             info!(
-                "MSE bit is disabled. No BAR reprogramming parameter is returned: {:x?}",
+                "Decoding is disabled. No BAR reprogramming parameter is returned: {:x?}",
                 self.pending_bar_reprogram
             );
         }
 
-        Vec::new()
+        ready
     }
 
     pub fn read_config_register(&self, reg_idx: usize) -> u32 {
@@ -1125,11 +1161,9 @@ impl PciConfiguration {
         reg_idx: usize,
         data: &[u8],
     ) -> Option<BarReprogrammingParams> {
-        if data.len() != 4 {
-            return None;
-        }
+        let data = *data.as_array::<4>()?;
 
-        let value = LittleEndian::read_u32(data);
+        let value = u32::from_le_bytes(data);
 
         // Ignore the case where the BAR size is being asked for.
         if self.is_bar_size_probe(reg_idx, value) {
@@ -1254,14 +1288,6 @@ impl PciConfiguration {
             }
             None => value == BAR_SIZE_PROBE_ALL_ONES,
         }
-    }
-
-    pub(crate) fn pending_bar_reprogram(&self) -> Vec<BarReprogrammingParams> {
-        self.pending_bar_reprogram.clone()
-    }
-
-    pub(crate) fn clear_pending_bar_reprogram(&mut self) {
-        self.pending_bar_reprogram = Vec::new();
     }
 
     /// Restore BAR address after a failed move. This undoes the premature
@@ -1416,7 +1442,7 @@ impl PciBarConfiguration {
 
 #[cfg(test)]
 mod tests {
-    use vm_memory::ByteValued;
+    use zerocopy::{FromBytes, Immutable, IntoBytes};
 
     use super::*;
 
@@ -1427,33 +1453,19 @@ mod tests {
         registers[15] = 0xff;
 
         let state = PciConfigurationRegisterState::from(&registers);
-        let PciConfigurationRegisterState::Sparse(registers) = state else {
-            panic!("a new register map should be sparse");
-        };
-        assert_eq!(registers.as_slice(), &[(0, 0x1234_5678), (15, 0xff)]);
-    }
-
-    #[test]
-    fn test_register_map_restores_the_dense_form() {
-        // Snapshots of older versions carry every register.
-        #[expect(deprecated)]
-        let dense = PciConfigurationRegisterState::Linear(vec![1, 0, 3]);
-        assert_eq!(Into::<Vec<u32>>::into(dense), vec![1_u32, 0, 3]);
+        assert_eq!(state.0.as_slice(), &[(0, 0x1234_5678), (15, 0xff)]);
     }
 
     #[repr(C, packed)]
-    #[derive(Clone, Copy, Default)]
+    #[derive(Clone, Copy, Default, FromBytes, Immutable, IntoBytes)]
     struct TestCap {
         len: u8,
         foo: u8,
     }
 
-    // SAFETY: All members are simple numbers and any value is valid.
-    unsafe impl ByteValued for TestCap {}
-
     impl PciCapability for TestCap {
         fn bytes(&self) -> &[u8] {
-            self.as_slice()
+            self.as_bytes()
         }
 
         fn id(&self) -> PciCapabilityId {
@@ -1578,6 +1590,93 @@ mod tests {
     }
 
     #[test]
+    fn bar_address_bits_below_the_size_are_read_only() {
+        let mut cfg = reloc_config(None);
+        let bar = PciBarConfiguration::new(
+            0,
+            0x10_0000,
+            PciBarRegionType::Memory32BitRegion,
+            PciBarPrefetchable::NotPrefetchable,
+        )
+        .set_address(0xc000_0000);
+        cfg.add_pci_bar(&bar).unwrap();
+        let bar = PciBarConfiguration::new(
+            2,
+            0x2_0000_0000,
+            PciBarRegionType::Memory64BitRegion,
+            PciBarPrefetchable::NotPrefetchable,
+        )
+        .set_address(0x8_0000_0000);
+        cfg.add_pci_bar(&bar).unwrap();
+        let rom = PciBarConfiguration::new(
+            ROM_BAR_IDX,
+            0x1_0000,
+            PciBarRegionType::Memory32BitRegion,
+            PciBarPrefetchable::NotPrefetchable,
+        )
+        .set_address(0xf000_0000);
+        cfg.add_pci_rom_bar(&rom, 1).unwrap();
+        cfg.write_reg(COMMAND_REG, COMMAND_REG_MEMORY_SPACE_MASK);
+
+        // Low address bits are dropped, so the BAR stays where it is.
+        let reprogram = cfg.write_config_register(BAR0_REG, 0, &0xc008_0000u32.to_le_bytes());
+        assert!(reprogram.is_empty());
+        assert_eq!(cfg.read_reg(BAR0_REG), 0xc000_0000);
+
+        // A move lands on the aligned address.
+        let reprogram = cfg.write_config_register(BAR0_REG, 0, &0xd008_0000u32.to_le_bytes());
+        assert_eq!(reprogram.len(), 1);
+        assert_eq!(reprogram[0].new_base, 0xd000_0000);
+        assert_eq!(cfg.read_reg(BAR0_REG), 0xd000_0000);
+
+        // An 8 GiB BAR has no writable address bit in its low half and
+        // none below bit 33 in its high half.
+        let reprogram = cfg.write_config_register(BAR0_REG + 2, 0, &0x1000_0000u32.to_le_bytes());
+        assert!(reprogram.is_empty());
+        let reprogram = cfg.write_config_register(BAR0_REG + 3, 0, &0x9u32.to_le_bytes());
+        assert!(reprogram.is_empty());
+        assert_eq!(cfg.get_bar_addr(2), 0x8_0000_0000);
+        let reprogram = cfg.write_config_register(BAR0_REG + 3, 0, &0xbu32.to_le_bytes());
+        assert_eq!(reprogram.len(), 1);
+        assert_eq!(reprogram[0].new_base, 0xa_0000_0000);
+        assert_eq!(cfg.read_reg(BAR0_REG + 3), 0xa);
+        assert_eq!(cfg.get_bar_addr(2), 0xa_0000_0000);
+
+        let reprogram = cfg.write_config_register(ROM_BAR_REG, 0, &0xf000_8001u32.to_le_bytes());
+        assert!(reprogram.is_empty());
+        assert_eq!(cfg.read_reg(ROM_BAR_REG), 0xf000_0001);
+    }
+
+    #[test]
+    fn restored_bar_keeps_its_saved_writable_bits() {
+        let mut cfg = reloc_config(None);
+        let bar = PciBarConfiguration::new(
+            0,
+            0x10_0000,
+            PciBarRegionType::Memory32BitRegion,
+            PciBarPrefetchable::NotPrefetchable,
+        )
+        .set_address(0xc000_0000);
+        cfg.add_pci_bar(&bar).unwrap();
+        // The mask an older version saved, with the bits below the size writable.
+        cfg.writable_bits[BAR0_REG] = BAR_MEM_ADDR_MASK;
+
+        let mut cfg = reloc_config(Some(cfg.state()));
+        cfg.write_reg(COMMAND_REG, COMMAND_REG_MEMORY_SPACE_MASK);
+
+        assert_eq!(cfg.writable_bits[BAR0_REG], BAR_MEM_ADDR_MASK);
+        let reprogram = cfg.write_config_register(BAR0_REG, 0, &0xc000_0000u32.to_le_bytes());
+        assert!(reprogram.is_empty());
+        assert_eq!(cfg.read_reg(BAR0_REG), 0xc000_0000);
+
+        // The bits below the size stay writable, as in the older version.
+        let reprogram = cfg.write_config_register(BAR0_REG, 0, &0xc008_0000u32.to_le_bytes());
+        assert_eq!(reprogram.len(), 1);
+        assert_eq!(reprogram[0].new_base, 0xc008_0000);
+        assert_eq!(cfg.read_reg(BAR0_REG), 0xc008_0000);
+    }
+
+    #[test]
     fn unused_bar_size_probe_does_not_reprogram_previous_bar() {
         let mut cfg = PciConfiguration::new(
             0x1234,
@@ -1611,44 +1710,6 @@ mod tests {
 
         assert!(reprogram.is_empty());
         assert_eq!(cfg.get_bar_addr(0), bar_addr);
-    }
-
-    #[test]
-    fn registers_serialization_old_sender_json_still_parses() {
-        const OLD_JSON: &str = r#"{
-            "registers": [1, 0, 3],
-            "writable_bits": [0, 0, 7],
-            "bars": [],
-            "rom_bar_addr": 0,
-            "rom_bar_size": 0,
-            "rom_bar_used": false,
-            "last_capability": null,
-            "msix_cap_reg_idx": null
-        }"#;
-
-        let state: PciConfigurationState = serde_json::from_str(OLD_JSON).unwrap();
-        assert_eq!(Into::<Vec<u32>>::into(state.registers), vec![1, 0, 3]);
-        assert_eq!(Into::<Vec<u32>>::into(state.writable_bits), vec![0, 0, 7]);
-
-        const NEW_JSON: &str = r#"{
-            "registers": [[0, 1], [5, 7], [7,8]],
-            "writable_bits":  [[0, 1], [5, 7], [7,9]],
-            "bars": [],
-            "rom_bar_addr": 0,
-            "rom_bar_size": 0,
-            "rom_bar_used": false,
-            "last_capability": null,
-            "msix_cap_reg_idx": null
-        }"#;
-
-        let state: PciConfigurationState = serde_json::from_str(NEW_JSON).unwrap();
-        let expected: &[u32] = &[1, 0, 0, 0, 0, 7, 0, 8];
-        let actual_vec: Vec<u32> = state.registers.into();
-        assert_eq!(&actual_vec[..8], expected);
-
-        let actual_vec: Vec<u32> = state.writable_bits.into();
-        let expected: &[u32] = &[1, 0, 0, 0, 0, 7, 0, 9];
-        assert_eq!(&actual_vec[..8], expected);
     }
 
     const RELOC_BAR_SIZE: u64 = 0x8_0000;
@@ -1880,16 +1941,107 @@ mod tests {
         add_reloc_bar(&mut cfg, 1, 0xd000_0000);
         cfg.write_reg(COMMAND_REG, 0);
 
-        cfg.write_config_register(BAR0_REG + 1, 0, &0xe000_0000u32.to_le_bytes());
         cfg.write_config_register(BAR0_REG + 1, 0, &0xf000_0000u32.to_le_bytes());
+        let mut state = cfg.state();
+        let mut first = state.pending_bar_reprogram[0];
+        first.bar_idx = None;
+        first.new_base = 0xe000_0000;
+        let mut second = first;
+        second.old_base = first.new_base;
+        second.new_base = 0xf000_0000;
+        state.pending_bar_reprogram = vec![first, second];
 
-        let pending = restore_legacy(&cfg);
+        let pending = reloc_config(Some(state)).pending_bar_reprogram;
 
-        assert_eq!(pending.len(), 2);
+        assert_eq!(pending.len(), 1);
         assert_eq!(pending[0].bar_idx, Some(1));
-        assert_eq!(pending[0].new_base, 0xe000_0000);
-        assert_eq!(pending[1].bar_idx, Some(1));
-        assert_eq!(pending[1].new_base, 0xf000_0000);
+        assert_eq!(pending[0].old_base, 0xd000_0000);
+        assert_eq!(pending[0].new_base, 0xf000_0000);
+    }
+
+    #[test]
+    fn deferred_bar_moves_preserve_the_mapped_address() {
+        let mut cfg = reloc_config(None);
+        add_reloc_bar(&mut cfg, 0, 0xc000_0000);
+        add_reloc_bar(&mut cfg, 1, 0xd000_0000);
+        cfg.write_reg(COMMAND_REG, 0);
+
+        for i in 1..=128u32 {
+            for idx in 0..2 {
+                let address = 0xe000_0000 + (idx as u32 * 0x100 + i) * RELOC_BAR_SIZE as u32;
+                assert!(
+                    cfg.write_config_register(BAR0_REG + idx, 0, &address.to_le_bytes())
+                        .is_empty()
+                );
+            }
+            assert_eq!(cfg.pending_bar_reprogram.len(), 2);
+        }
+        let pending =
+            cfg.write_config_register(COMMAND_REG, 0, &COMMAND_REG_MEMORY_SPACE_MASK.to_le_bytes());
+        assert_eq!(pending.len(), 2);
+        for (idx, param) in pending.iter().enumerate() {
+            assert_eq!(param.bar_idx, Some(idx));
+            assert_eq!(param.old_base, 0xc000_0000 + idx as u64 * 0x1000_0000);
+            assert_eq!(param.new_base, cfg.get_bar_addr(idx));
+            cfg.restore_bar_addr(param);
+            assert_eq!(cfg.get_bar_addr(idx), param.old_base);
+        }
+    }
+
+    #[test]
+    fn deferred_bar_move_back_to_mapped_address_is_a_noop() {
+        let mut cfg = reloc_config(None);
+        add_reloc_bar(&mut cfg, 0, 0xc000_0000);
+        cfg.write_reg(COMMAND_REG, 0);
+        cfg.write_config_register(BAR0_REG, 0, &0xd000_0000u32.to_le_bytes());
+        cfg.write_config_register(BAR0_REG, 0, &0xc000_0000u32.to_le_bytes());
+        assert!(cfg.pending_bar_reprogram.is_empty());
+        assert!(cfg.write_config_register(
+            COMMAND_REG, 0, &COMMAND_REG_MEMORY_SPACE_MASK.to_le_bytes(),
+        ).is_empty());
+    }
+
+    #[test]
+    fn pending_bar_moves_wait_for_their_decoding() {
+        let mut cfg = reloc_config(None);
+        let io_bar = PciBarConfiguration::new(
+            0,
+            0x100,
+            PciBarRegionType::IoRegion,
+            PciBarPrefetchable::NotPrefetchable,
+        );
+        cfg.add_pci_bar(&io_bar).unwrap();
+        let mem_bar = PciBarConfiguration::new(
+            1,
+            RELOC_BAR_SIZE,
+            PciBarRegionType::Memory32BitRegion,
+            PciBarPrefetchable::NotPrefetchable,
+        );
+        cfg.add_pci_bar(&mem_bar).unwrap();
+
+        // The guest assigns both unassigned BARs with decoding disabled.
+        assert!(
+            cfg.write_config_register(BAR0_REG, 0, &0xc001u32.to_le_bytes())
+                .is_empty()
+        );
+        assert!(
+            cfg.write_config_register(BAR0_REG + 1, 0, &0xd000_0000u32.to_le_bytes())
+                .is_empty()
+        );
+
+        let mem =
+            cfg.write_config_register(COMMAND_REG, 0, &COMMAND_REG_MEMORY_SPACE_MASK.to_le_bytes());
+        assert_eq!(mem.len(), 1);
+        assert_eq!(mem[0].bar_idx, Some(1));
+        assert_eq!(mem[0].old_base, 0);
+        assert_eq!(mem[0].new_base, 0xd000_0000);
+
+        let command = COMMAND_REG_MEMORY_SPACE_MASK | COMMAND_REG_IO_SPACE_MASK;
+        let io = cfg.write_config_register(COMMAND_REG, 0, &command.to_le_bytes());
+        assert_eq!(io.len(), 1);
+        assert_eq!(io[0].bar_idx, Some(0));
+        assert_eq!(io[0].old_base, 0);
+        assert_eq!(io[0].new_base, 0xc000);
     }
 
     #[test]

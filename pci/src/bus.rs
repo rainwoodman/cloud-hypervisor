@@ -10,10 +10,11 @@ use std::ops::DerefMut;
 use std::result;
 use std::sync::{Arc, Barrier, Mutex};
 
-use byteorder::{ByteOrder, LittleEndian};
 use log::warn;
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use vm_device::BusDevice;
+use vm_migration::{Migratable, MigratableError, Pausable, Snapshot, Snapshottable, Transportable};
 
 use crate::PciBdf;
 use crate::configuration::{PciBridgeSubclass, PciClassCode, PciConfiguration, PciHeaderType};
@@ -141,6 +142,15 @@ impl PciBus {
         Ok(())
     }
 
+    /// Returns whether the device occupying this slot supports removal.
+    ///
+    /// Returns `None` if the slot has no device.
+    pub fn is_device_removable(&self, device_id: u8) -> Option<bool> {
+        self.devices
+            .get(&device_id)
+            .map(|device| device.lock().unwrap().is_removable())
+    }
+
     pub fn remove_by_device(&mut self, device: &Arc<Mutex<dyn PciDevice>>) -> Result<()> {
         self.devices.retain(|_, dev| !Arc::ptr_eq(dev, device));
         Ok(())
@@ -226,6 +236,22 @@ impl PciBus {
         }
     }
 
+    fn write_config_register(
+        &self,
+        device_id: u8,
+        register: usize,
+        offset: u64,
+        data: &[u8],
+    ) -> Option<Arc<Barrier>> {
+        let d = self.devices.get(&device_id)?;
+        let mut device = d.lock().unwrap();
+
+        let (bar_reprogram, ret) = device.write_config_register(register, offset, data);
+        self.apply_bar_reprogramming(device.deref_mut(), &bar_reprogram);
+
+        ret
+    }
+
     fn apply_bar_reprogramming(&self, device: &mut dyn PciDevice, bars: &[BarReprogrammingParams]) {
         for bar in bars {
             if let Err(e) = self.device_reloc.move_bar(
@@ -239,13 +265,20 @@ impl PciBus {
             ) {
                 // Rollback the changes from detect_bar_reprogramming().
                 warn!(
-                    "Failed moving device BAR: {}: 0x{:x}->0x{:x}(0x{:x}), keeping old BAR",
+                    "Failed moving device BAR: {:?}: 0x{:x}->0x{:x}(0x{:x}), keeping old BAR",
                     e, bar.old_base, bar.new_base, bar.len
                 );
                 device.restore_bar_addr(bar);
             }
         }
     }
+}
+
+pub const PCI_CONFIG_IO_SNAPSHOT_ID: &str = "__pci_config_io";
+
+#[derive(Default, Serialize, Deserialize)]
+pub struct PciConfigIoState {
+    config_address: u32,
 }
 
 pub struct PciConfigIo {
@@ -255,9 +288,9 @@ pub struct PciConfigIo {
 }
 
 impl PciConfigIo {
-    pub fn new(pci_bus: Arc<Mutex<PciBus>>) -> Self {
+    pub fn new(pci_bus: Arc<Mutex<PciBus>>, state: Option<PciConfigIoState>) -> Self {
         PciConfigIo {
-            config_address: 0,
+            config_address: state.unwrap_or_default().config_address,
             pci_bus,
         }
     }
@@ -282,7 +315,6 @@ impl PciConfigIo {
         }
 
         self.pci_bus
-            .as_ref()
             .lock()
             .unwrap()
             .devices
@@ -302,28 +334,18 @@ impl PciConfigIo {
             return None;
         }
 
-        let (bus, device, _function, register) =
+        let (bus, device, function, register) =
             parse_io_config_address(self.config_address & !0x8000_0000);
 
-        // Only support one bus.
-        if bus != 0 {
+        // Only support bus 0 and single-function devices.
+        if bus != 0 || function > 0 {
             return None;
         }
 
-        let pci_bus = self.pci_bus.as_ref().lock().unwrap();
-        if let Some(d) = pci_bus.devices.get(&(device as u8)) {
-            let mut device = d.lock().unwrap();
-
-            // Update the register value
-            let (bar_reprogram, ret) = device.write_config_register(register, offset, data);
-
-            // Move the device's BAR if needed
-            pci_bus.apply_bar_reprogramming(device.deref_mut(), &bar_reprogram);
-
-            ret
-        } else {
-            None
-        }
+        self.pci_bus
+            .lock()
+            .unwrap()
+            .write_config_register(device as u8, register, offset, data)
     }
 
     fn set_config_address(&mut self, offset: u64, data: &[u8]) {
@@ -339,7 +361,10 @@ impl PciConfigIo {
                 0x0000_ffff << (offset * 8),
                 ((u32::from(data[1]) << 8) | u32::from(data[0])) << (offset * 8),
             ),
-            4 => (0xffff_ffff, LittleEndian::read_u32(data)),
+            4 => (
+                0xffff_ffff,
+                u32::from_le_bytes(*data.as_array().expect("data should be 4 bytes")),
+            ),
             _ => return,
         };
         self.config_address = (self.config_address & !mask) | value;
@@ -382,6 +407,22 @@ impl BusDevice for PciConfigIo {
     }
 }
 
+impl Snapshottable for PciConfigIo {
+    fn id(&self) -> String {
+        PCI_CONFIG_IO_SNAPSHOT_ID.to_string()
+    }
+
+    fn snapshot(&mut self) -> result::Result<Snapshot, MigratableError> {
+        Snapshot::new_from_state(&PciConfigIoState {
+            config_address: self.config_address,
+        })
+    }
+}
+
+impl Pausable for PciConfigIo {}
+impl Transportable for PciConfigIo {}
+impl Migratable for PciConfigIo {}
+
 /// Emulates PCI memory-mapped configuration access mechanism.
 pub struct PciConfigMmio {
     pci_bus: Arc<Mutex<PciBus>>,
@@ -410,28 +451,27 @@ impl PciConfigMmio {
             })
     }
 
-    fn config_space_write(&mut self, config_address: u32, offset: u64, data: &[u8]) {
+    fn config_space_write(
+        &mut self,
+        config_address: u32,
+        offset: u64,
+        data: &[u8],
+    ) -> Option<Arc<Barrier>> {
         if offset as usize + data.len() > 4 {
-            return;
+            return None;
         }
 
         let (bus, device, _function, register) = parse_mmio_config_address(config_address);
 
         // Only support one bus.
         if bus != 0 {
-            return;
+            return None;
         }
 
-        let pci_bus = self.pci_bus.lock().unwrap();
-        if let Some(d) = pci_bus.devices.get(&(device as u8)) {
-            let mut device = d.lock().unwrap();
-
-            // Update the register value
-            let (bar_reprogram, _) = device.write_config_register(register, offset, data);
-
-            // Move the device's BAR if needed
-            pci_bus.apply_bar_reprogramming(device.deref_mut(), &bar_reprogram);
-        }
+        self.pci_bus
+            .lock()
+            .unwrap()
+            .write_config_register(device as u8, register, offset, data)
     }
 }
 
@@ -457,9 +497,7 @@ impl BusDevice for PciConfigMmio {
         if offset > u64::from(u32::MAX) {
             return None;
         }
-        self.config_space_write(offset as u32, offset % 4, data);
-
-        None
+        self.config_space_write(offset as u32, offset % 4, data)
     }
 }
 
@@ -510,8 +548,8 @@ fn parse_io_config_address(config_address: u32) -> (usize, usize, usize, usize) 
 #[cfg(test)]
 mod tests {
     use std::error::Error;
-    use std::io;
     use std::result::Result;
+    use std::{assert_matches, io};
 
     use super::*;
     use crate::configuration::PciBarRegionType;
@@ -559,22 +597,12 @@ mod tests {
 
         for (offset, data, expected) in test_cases {
             let pci_bus = Arc::new(Mutex::new(setup_bus()));
-            let mut config_io = PciConfigIo::new(pci_bus);
+            let mut config_io = PciConfigIo::new(pci_bus, None);
             config_io.config_address = 0x1122_3344;
 
             config_io.write(0, *offset, data);
 
             assert_eq!(config_io.config_address, *expected);
-        }
-    }
-
-    #[test]
-    // Test to acquire all IDs that can be acquired
-    fn allocate_device_id_next_free() {
-        // The first address is occupied by the root
-        let mut bus = setup_bus();
-        for expected_id in 1..NUM_DEVICE_IDS {
-            assert_eq!(expected_id, bus.allocate_device_id(None).unwrap());
         }
     }
 
@@ -593,10 +621,10 @@ mod tests {
     #[test]
     fn allocate_device_id_zero_is_taken_by_the_host_bridge() {
         let mut bus = setup_bus();
-        assert!(matches!(
+        assert_matches!(
             bus.allocate_device_id(Some(PCI_ROOT_DEVICE_ID)),
             Err(PciRootError::AlreadyInUsePciDeviceSlot(0))
-        ));
+        );
     }
 
     #[test]
@@ -608,10 +636,10 @@ mod tests {
             PCI_ROOT_DEVICE_ID,
             bus.allocate_device_id(Some(PCI_ROOT_DEVICE_ID))?
         );
-        assert!(matches!(
+        assert_matches!(
             bus.allocate_device_id(Some(PCI_ROOT_DEVICE_ID)),
             Err(PciRootError::AlreadyInUsePciDeviceSlot(0))
-        ));
+        );
         Ok(())
     }
 
@@ -645,10 +673,10 @@ mod tests {
         let max_id = NUM_DEVICE_IDS - 1;
         bus.reserve_device_id(max_id)?;
         let result = bus.reserve_device_id(max_id);
-        assert!(matches!(
+        assert_matches!(
             result,
-            Err(PciRootError::AlreadyInUsePciDeviceSlot(x)) if x == usize::from(max_id),
-        ));
+            Err(PciRootError::AlreadyInUsePciDeviceSlot(x)) if x == usize::from(max_id)
+        );
         Ok(())
     }
 
@@ -667,10 +695,10 @@ mod tests {
         let mut bus = setup_bus();
         let max_id = NUM_DEVICE_IDS + 1;
         let result = bus.allocate_device_id(Some(max_id));
-        assert!(matches!(
+        assert_matches!(
             result,
-            Err(PciRootError::InvalidPciDeviceSlot(x)) if x == usize::from(max_id),
-        ));
+            Err(PciRootError::InvalidPciDeviceSlot(x)) if x == usize::from(max_id)
+        );
         Ok(())
     }
 
@@ -683,9 +711,6 @@ mod tests {
             assert_eq!(expected_id, bus.allocate_device_id(None).unwrap());
         }
         let result = bus.allocate_device_id(None);
-        assert!(matches!(
-            result,
-            Err(PciRootError::NoPciDeviceSlotAvailable),
-        ));
+        assert_matches!(result, Err(PciRootError::NoPciDeviceSlotAvailable));
     }
 }

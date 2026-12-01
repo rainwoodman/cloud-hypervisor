@@ -2,12 +2,14 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 //
-use std::collections::HashSet;
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
+use std::ops::{Deref, DerefMut};
+use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::path::{Path, PathBuf};
 #[cfg(feature = "fw_cfg")]
 use std::str::FromStr;
-use std::{fmt, fs, result};
+use std::sync::Arc;
+use std::{fmt, fs, io, result};
 
 use arch::CpuProfileConfig;
 #[cfg(target_arch = "x86_64")]
@@ -16,12 +18,14 @@ use block::ImageType;
 pub use block::fcntl::LockGranularityChoice;
 #[cfg(target_arch = "x86_64")]
 use devices::debug_console;
-use log::{debug, warn};
+use landlock::AccessFs;
+use log::warn;
 use net_util::MacAddr;
 use serde::de::{Error as DeError, Visitor};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use thiserror::Error;
 use virtio_devices::RateLimiterConfig;
+pub use virtio_devices::vsock::SocketType;
 
 use crate::Landlock;
 use crate::landlock::LandlockError;
@@ -81,10 +85,13 @@ pub struct CpusConfig {
     pub topology: Option<CpuTopology>,
     #[serde(default)]
     pub kvm_hyperv: bool,
+    #[cfg(target_arch = "x86_64")]
+    #[serde(default)]
+    pub kvm_hint_realtime: bool,
     #[serde(default = "default_cpuconfig_max_phys_bits")]
     pub max_phys_bits: u8,
-    #[serde(default)]
-    pub affinity: Option<Box<[CpuAffinity]>>,
+    #[serde(default, skip_serializing_if = "<[_]>::is_empty")]
+    pub affinity: Box<[CpuAffinity]>,
     #[serde(default)]
     pub features: CpuFeatures,
     #[serde(default)]
@@ -98,9 +105,9 @@ pub struct CpusConfig {
     #[serde(
         default,
         rename = "x-cpuid-overrides",
-        skip_serializing_if = "Vec::is_empty"
+        skip_serializing_if = "<[_]>::is_empty"
     )]
-    pub cpuid_overrides: Vec<CpuidOverride>,
+    pub cpuid_overrides: Box<[CpuidOverride]>,
 }
 
 pub const DEFAULT_VCPUS: u32 = 1;
@@ -112,14 +119,16 @@ impl Default for CpusConfig {
             max_vcpus: DEFAULT_VCPUS,
             topology: None,
             kvm_hyperv: false,
+            #[cfg(target_arch = "x86_64")]
+            kvm_hint_realtime: false,
             max_phys_bits: DEFAULT_MAX_PHYS_BITS,
-            affinity: None,
+            affinity: Box::new([]),
             features: CpuFeatures::default(),
             nested: false,
             core_scheduling: CoreScheduling::default(),
             profile: CpuProfileConfig::default(),
             #[cfg(target_arch = "x86_64")]
-            cpuid_overrides: Vec::new(),
+            cpuid_overrides: Box::new([]),
         }
     }
 }
@@ -134,6 +143,10 @@ pub fn default_platformconfig_iommu_address_width_bits() -> u8 {
     DEFAULT_IOMMU_ADDRESS_WIDTH_BITS
 }
 
+fn default_platformconfig_iommufd() -> bool {
+    true
+}
+
 pub fn default_platformconfig_vfio_p2p_dma() -> bool {
     true
 }
@@ -143,16 +156,16 @@ pub fn default_platformconfig_vfio_p2p_dma() -> bool {
 pub struct PlatformConfig {
     #[serde(default = "default_platformconfig_num_pci_segments")]
     pub num_pci_segments: u16,
-    #[serde(default)]
-    pub iommu_segments: Option<Box<[u16]>>,
+    #[serde(default, skip_serializing_if = "<[_]>::is_empty")]
+    pub iommu_segments: Box<[u16]>,
     #[serde(default = "default_platformconfig_iommu_address_width_bits")]
     pub iommu_address_width_bits: u8,
     #[serde(default)]
     pub system_serial_number: Option<String>,
     #[serde(default)]
     pub system_uuid: Option<String>,
-    #[serde(default)]
-    pub oem_strings: Option<Box<[String]>>,
+    #[serde(default, skip_serializing_if = "<[_]>::is_empty")]
+    pub oem_strings: Box<[String]>,
     #[serde(default)]
     pub system_manufacturer: Option<String>,
     #[serde(default)]
@@ -168,11 +181,11 @@ pub struct PlatformConfig {
     #[cfg(feature = "sev_snp")]
     #[serde(default)]
     pub sev_snp: bool,
-    #[serde(default)]
+    #[serde(default = "default_platformconfig_iommufd")]
     pub iommufd: bool,
-    // FDs are not serialized and any deserialized value is invalid; see NetConfig::fds.
-    #[serde(default, deserialize_with = "deserialize_platformconfig_iommufd_fd")]
-    pub iommufd_fd: Option<i32>,
+    // Deserialized FDs are discarded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub iommufd_fd: ExternalFd,
     #[serde(default = "default_platformconfig_vfio_p2p_dma")]
     pub vfio_p2p_dma: bool,
 }
@@ -214,25 +227,10 @@ impl PlatformConfig {
         let smbios = arch::SmbiosConfig {
             system,
             chassis,
-            oem_strings: self.oem_strings.clone().unwrap_or_default(),
+            oem_strings: self.oem_strings.clone(),
         };
 
         (!smbios.is_empty()).then_some(smbios)
-    }
-}
-
-fn deserialize_platformconfig_iommufd_fd<'de, D>(d: D) -> Result<Option<i32>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    let invalid_fd: Option<i32> = Option::deserialize(d)?;
-    if invalid_fd.is_some() {
-        debug!(
-            "FD in 'PlatformConfig::iommufd_fd' won't be deserialized as it is most likely invalid now. Deserializing it as -1."
-        );
-        Ok(Some(-1))
-    } else {
-        Ok(None)
     }
 }
 
@@ -297,8 +295,8 @@ impl ApplyLandlock for MemoryZoneConfig {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize, Default)]
 pub enum HotplugMethod {
-    #[default]
     Acpi,
+    #[default]
     VirtioMem,
 }
 
@@ -328,8 +326,8 @@ pub struct MemoryConfig {
     pub prefault: bool,
     #[serde(default)]
     pub reserve: Option<bool>,
-    #[serde(default)]
-    pub zones: Option<Vec<MemoryZoneConfig>>,
+    #[serde(default, skip_serializing_if = "<[_]>::is_empty")]
+    pub zones: Box<[MemoryZoneConfig]>,
     #[serde(default = "default_memoryconfig_thp")]
     pub thp: bool,
 }
@@ -341,7 +339,7 @@ impl Default for MemoryConfig {
         MemoryConfig {
             size: DEFAULT_MEMORY_MB << 20,
             mergeable: false,
-            hotplug_method: HotplugMethod::Acpi,
+            hotplug_method: HotplugMethod::default(),
             hotplug_size: None,
             hotplugged_size: None,
             shared: false,
@@ -349,7 +347,7 @@ impl Default for MemoryConfig {
             hugepage_size: None,
             prefault: false,
             reserve: None,
-            zones: None,
+            zones: Box::new([]),
             thp: true,
         }
     }
@@ -482,8 +480,8 @@ pub struct DiskConfig {
     pub disable_aio: bool,
     #[serde(default)]
     pub serial: Option<String>,
-    #[serde(default)]
-    pub queue_affinity: Option<Box<[VirtQueueAffinity]>>,
+    #[serde(default, skip_serializing_if = "<[_]>::is_empty")]
+    pub queue_affinity: Box<[VirtQueueAffinity]>,
     #[serde(default)]
     pub backing_files: bool,
     #[serde(default = "default_diskconfig_sparse")]
@@ -499,7 +497,7 @@ pub struct DiskConfig {
 impl ApplyLandlock for DiskConfig {
     fn apply_landlock(&self, landlock: &mut Landlock) -> LandlockResult<()> {
         if let Some(path) = &self.path {
-            landlock.add_rule_with_access(path, "rw")?;
+            landlock.add_rule_with_access(path, if self.readonly { "r" } else { "rw" })?;
         }
         Ok(())
     }
@@ -519,6 +517,60 @@ pub fn default_diskconfig_queue_size() -> u16 {
 
 pub fn default_diskconfig_sparse() -> bool {
     true
+}
+
+/// A descriptor shared by config clones. Deserialization leaves it empty.
+#[derive(Clone, Debug, Default)]
+pub struct ExternalFd(Option<Arc<OwnedFd>>);
+
+impl Deref for ExternalFd {
+    type Target = Option<Arc<OwnedFd>>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl DerefMut for ExternalFd {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+impl PartialEq for ExternalFd {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.as_ref().map(|fd| fd.as_raw_fd()) == other.0.as_ref().map(|fd| fd.as_raw_fd())
+    }
+}
+
+impl Eq for ExternalFd {}
+
+impl Serialize for ExternalFd {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.0
+            .as_ref()
+            .map_or(-1, |fd| fd.as_raw_fd())
+            .serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for ExternalFd {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let _ = Option::<RawFd>::deserialize(deserializer)?;
+        Ok(Self::default())
+    }
+}
+
+impl From<OwnedFd> for ExternalFd {
+    fn from(fd: OwnedFd) -> Self {
+        Self(Some(Arc::new(fd)))
+    }
+}
+
+impl From<fs::File> for ExternalFd {
+    fn from(file: fs::File) -> Self {
+        Self::from(OwnedFd::from(file))
+    }
 }
 
 #[serde_with::skip_serializing_none]
@@ -545,14 +597,9 @@ pub struct NetConfig {
     pub vhost_socket: Option<String>,
     #[serde(default)]
     pub vhost_mode: VhostMode,
-    // Special deserialize handling:
-    // Therefore, we don't serialize FDs, and whatever value is here after
-    // deserialization is invalid.
-    //
-    // Valid FDs are transmitted via a different channel (SCM_RIGHTS message)
-    // and will be populated into this struct on the destination VMM eventually.
-    #[serde(default, deserialize_with = "deserialize_netconfig_fds")]
-    pub fds: Option<Vec<i32>>,
+    // Deserialization keeps the FD count for restore.
+    #[serde(default, skip_serializing_if = "<[_]>::is_empty")]
+    pub fds: Box<[ExternalFd]>,
     #[serde(default)]
     pub rate_limiter_config: Option<RateLimiterConfig>,
     #[serde(default)]
@@ -577,21 +624,6 @@ pub const DEFAULT_NET_QUEUE_SIZE: u16 = 256;
 
 pub fn default_netconfig_queue_size() -> u16 {
     DEFAULT_NET_QUEUE_SIZE
-}
-
-fn deserialize_netconfig_fds<'de, D>(d: D) -> Result<Option<Vec<i32>>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    let invalid_fds: Option<Vec<i32>> = Option::deserialize(d)?;
-    if let Some(invalid_fds) = invalid_fds {
-        debug!(
-            "FDs in 'NetConfig' won't be deserialized as they are most likely invalid now. Deserializing them as -1."
-        );
-        Ok(Some(vec![-1; invalid_fds.len()]))
-    } else {
-        Ok(None)
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -677,7 +709,7 @@ pub struct GenericVhostUserConfig {
     #[serde(flatten)]
     pub pci_common: PciDeviceCommonConfig,
     pub socket: PathBuf,
-    pub queue_sizes: Vec<u16>,
+    pub queue_sizes: Box<[u16]>,
     pub device_type: u32,
 }
 
@@ -709,39 +741,77 @@ impl ApplyLandlock for PmemConfig {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
-pub enum ConsoleOutputMode {
+#[serde(deny_unknown_fields)]
+pub struct TcpConsoleConfig {
+    #[serde(deserialize_with = "deserialize_tcp_address")]
+    pub address: SocketAddr,
+    /// Client mode is not supported.
+    #[serde(default = "TcpConsoleConfig::default_server")]
+    pub server: bool,
+}
+
+pub(crate) fn parse_tcp_address(address: &str) -> io::Result<SocketAddr> {
+    address
+        .parse()
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))
+}
+
+fn deserialize_tcp_address<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<SocketAddr, D::Error> {
+    let address = String::deserialize(deserializer)?;
+    parse_tcp_address(&address).map_err(DeError::custom)
+}
+
+impl TcpConsoleConfig {
+    fn default_server() -> bool {
+        true
+    }
+}
+
+/// Output of a serial or virtio console.
+///
+/// Serialized as a `mode` tag next to the fields of the variant. The HTTP API,
+/// snapshots, and migration all rely on this flat JSON format.
+#[serde_with::skip_serializing_none]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(tag = "mode")]
+pub enum ConsoleOutput {
     Off,
-    Pty,
+    Pty {
+        /// Path of the PTY. Unknown until the device has been created.
+        #[serde(default)]
+        file: Option<PathBuf>,
+    },
     Tty,
-    File,
-    Socket,
+    File {
+        file: PathBuf,
+    },
+    Socket {
+        socket: PathBuf,
+    },
+    Tcp {
+        tcp: TcpConsoleConfig,
+    },
     Null,
 }
 
-/// Common configuration for plain console configs.
-///
-/// Independent of PCI or legacy devices.
-#[serde_with::skip_serializing_none]
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
-pub struct CommonConsoleConfig {
-    #[serde(default)]
-    pub file: Option<PathBuf>,
-    pub mode: ConsoleOutputMode,
-    #[serde(default)]
-    pub socket: Option<PathBuf>,
-}
-
-impl ApplyLandlock for CommonConsoleConfig {
+impl ApplyLandlock for ConsoleOutput {
     fn apply_landlock(&self, landlock: &mut Landlock) -> LandlockResult<()> {
-        if self.mode == ConsoleOutputMode::Pty {
-            landlock.add_rule_with_access(Path::new("/dev/pts"), "rw")?;
-            landlock.add_rule_with_access(Path::new("/dev/ptmx"), "rw")?;
-        }
-        if let Some(file) = &self.file {
-            landlock.add_rule_with_access(file, "rw")?;
-        }
-        if let Some(socket) = &self.socket {
-            landlock.add_rule_with_access(socket, "rw")?;
+        match self {
+            ConsoleOutput::Pty { file } => {
+                landlock.add_rule_with_access(Path::new("/dev/pts"), "rw")?;
+                landlock.add_rule_with_access(Path::new("/dev/ptmx"), "rw")?;
+                if let Some(file) = file {
+                    landlock.add_rule_with_access(file, "rw")?;
+                }
+            }
+            ConsoleOutput::File { file } => landlock.add_rule_with_access(file, "rw")?,
+            ConsoleOutput::Socket { socket } => landlock.add_rule_with_access(socket, "rw")?,
+            ConsoleOutput::Off
+            | ConsoleOutput::Tty
+            | ConsoleOutput::Tcp { .. }
+            | ConsoleOutput::Null => {}
         }
         Ok(())
     }
@@ -751,28 +821,25 @@ impl ApplyLandlock for CommonConsoleConfig {
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub struct SerialConfig {
     #[serde(flatten)]
-    pub common: CommonConsoleConfig,
+    pub output: ConsoleOutput,
 }
 
 impl SerialConfig {
-    pub const SYNTAX: &str = "Control serial port: \"off|null|pty|tty|file=<path>|socket=<path>\"";
+    pub const SYNTAX: &'static str = "Control serial port: \
+        \"off|null|pty|tty|file=<path>|socket=<path>|tcp=<loopback_ip>:<port>,server=on\"";
 }
 
 impl Default for SerialConfig {
     fn default() -> Self {
         Self {
-            common: CommonConsoleConfig {
-                file: None,
-                mode: ConsoleOutputMode::Null,
-                socket: None,
-            },
+            output: ConsoleOutput::Null,
         }
     }
 }
 
 impl ApplyLandlock for SerialConfig {
     fn apply_landlock(&self, landlock: &mut Landlock) -> LandlockResult<()> {
-        self.common.apply_landlock(landlock)
+        self.output.apply_landlock(landlock)
     }
 }
 
@@ -780,23 +847,21 @@ impl ApplyLandlock for SerialConfig {
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub struct ConsoleConfig {
     #[serde(flatten)]
-    pub common: CommonConsoleConfig,
+    pub output: ConsoleOutput,
     #[serde(default, flatten)]
     pub pci_common: PciDeviceCommonConfig,
 }
 
 impl ConsoleConfig {
-    pub const SYNTAX: &str = "Control (virtio) console: \"off|null|pty|tty|file=<path>|socket=<path>,iommu=on|off,id=<device_id>,pci_segment=<segment_id>,pci_device_id=<pci_slot>\"";
+    pub const SYNTAX: &'static str = "Control (virtio) console: \
+        \"off|null|pty|tty|file=<path>|socket=<path>|tcp=<loopback_ip>:<port>,server=on,\
+        iommu=off|virtio,id=<device_id>,pci_segment=<segment_id>,pci_device_id=<pci_slot>\"";
 }
 
 impl Default for ConsoleConfig {
     fn default() -> Self {
         Self {
-            common: CommonConsoleConfig {
-                file: None,
-                mode: ConsoleOutputMode::Tty,
-                socket: None,
-            },
+            output: ConsoleOutput::Tty,
             pci_common: PciDeviceCommonConfig::default(),
         }
     }
@@ -804,7 +869,7 @@ impl Default for ConsoleConfig {
 
 impl ApplyLandlock for ConsoleConfig {
     fn apply_landlock(&self, landlock: &mut Landlock) -> LandlockResult<()> {
-        self.common.apply_landlock(landlock)
+        self.output.apply_landlock(landlock)
     }
 }
 
@@ -812,9 +877,8 @@ impl ApplyLandlock for ConsoleConfig {
 #[serde_with::skip_serializing_none]
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub struct DebugConsoleConfig {
-    #[serde(default)]
-    pub file: Option<PathBuf>,
-    pub mode: ConsoleOutputMode,
+    #[serde(flatten)]
+    pub output: ConsoleOutput,
     /// Optionally dedicated I/O-port, if the default port should not be used.
     pub iobase: Option<u16>,
 }
@@ -823,8 +887,7 @@ pub struct DebugConsoleConfig {
 impl Default for DebugConsoleConfig {
     fn default() -> Self {
         Self {
-            file: None,
-            mode: ConsoleOutputMode::Off,
+            output: ConsoleOutput::Off,
             iobase: Some(debug_console::DEFAULT_PORT as u16),
         }
     }
@@ -832,14 +895,7 @@ impl Default for DebugConsoleConfig {
 #[cfg(target_arch = "x86_64")]
 impl ApplyLandlock for DebugConsoleConfig {
     fn apply_landlock(&self, landlock: &mut Landlock) -> LandlockResult<()> {
-        if self.mode == ConsoleOutputMode::Pty {
-            landlock.add_rule_with_access(Path::new("/dev/pts"), "rw")?;
-            landlock.add_rule_with_access(Path::new("/dev/ptmx"), "rw")?;
-        }
-        if let Some(file) = &self.file {
-            landlock.add_rule_with_access(file, "rw")?;
-        }
-        Ok(())
+        self.output.apply_landlock(landlock)
     }
 }
 
@@ -850,30 +906,15 @@ pub struct DeviceConfig {
     pub pci_common: PciDeviceCommonConfig,
     #[serde(default)]
     pub path: Option<PathBuf>,
-    // FDs are not serialized and any deserialized value is invalid; see NetConfig::fds.
-    #[serde(default, deserialize_with = "deserialize_deviceconfig_fd")]
-    pub fd: Option<i32>,
+    // Deserialized FDs are discarded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fd: ExternalFd,
     #[serde(default)]
     pub x_nv_gpudirect_clique: Option<u8>,
     #[serde(default)]
-    pub x_exclude_mmap_bars: Vec<u64>,
+    pub x_exclude_mmap_bars: Box<[u64]>,
     #[serde(skip)]
     pub iommufd_dev_id: Option<u32>,
-}
-
-fn deserialize_deviceconfig_fd<'de, D>(d: D) -> Result<Option<i32>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    let invalid_fd: Option<i32> = Option::deserialize(d)?;
-    if invalid_fd.is_some() {
-        debug!(
-            "FD in 'DeviceConfig' won't be deserialized as it is most likely invalid now. Deserializing it as -1."
-        );
-        Ok(Some(-1))
-    } else {
-        Ok(None)
-    }
 }
 
 impl ApplyLandlock for DeviceConfig {
@@ -883,8 +924,9 @@ impl ApplyLandlock for DeviceConfig {
         let Some(path) = self.path.as_deref() else {
             return Ok(());
         };
-        let device_path = fs::read_link(path).map_err(LandlockError::OpenPath)?;
-        let iommu_group = device_path.file_name();
+        let iommu_group_path =
+            fs::read_link(path.join("iommu_group")).map_err(LandlockError::OpenPath)?;
+        let iommu_group = iommu_group_path.file_name();
         let iommu_group_str = iommu_group
             .ok_or(LandlockError::InvalidPath)?
             .to_str()
@@ -938,12 +980,14 @@ pub struct VsockConfig {
     pub pci_common: PciDeviceCommonConfig,
     pub cid: u32,
     pub socket: PathBuf,
+    #[serde(default)]
+    pub socket_type: SocketType,
 }
 
 impl ApplyLandlock for VsockConfig {
     fn apply_landlock(&self, landlock: &mut Landlock) -> LandlockResult<()> {
         if let Some(parent) = self.socket.parent() {
-            landlock.add_rule_with_access(parent, "w")?;
+            landlock.add_rule(parent, AccessFs::MakeSock.into())?;
         }
 
         landlock.add_rule_with_access(&self.socket, "rw")?;
@@ -987,14 +1031,14 @@ pub struct NumaDistance {
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub struct NumaConfig {
     pub guest_numa_id: u32,
-    #[serde(default)]
-    pub cpus: Option<Box<[u32]>>,
-    #[serde(default)]
-    pub distances: Option<Box<[NumaDistance]>>,
-    #[serde(default)]
-    pub memory_zones: Option<Box<[String]>>,
-    #[serde(default)]
-    pub pci_segments: Option<Box<[u16]>>,
+    #[serde(default, skip_serializing_if = "<[_]>::is_empty")]
+    pub cpus: Box<[u32]>,
+    #[serde(default, skip_serializing_if = "<[_]>::is_empty")]
+    pub distances: Box<[NumaDistance]>,
+    #[serde(default, skip_serializing_if = "<[_]>::is_empty")]
+    pub memory_zones: Box<[String]>,
+    #[serde(default, skip_serializing_if = "<[_]>::is_empty")]
+    pub pci_segments: Box<[u16]>,
     #[serde(default)]
     pub device_id: Option<String>,
 }
@@ -1089,7 +1133,7 @@ impl Default for FwCfgConfig {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct FwCfgItemList {
     #[serde(default)]
-    pub item_list: Vec<FwCfgItem>,
+    pub item_list: Box<[FwCfgItem]>,
 }
 
 #[cfg(feature = "fw_cfg")]
@@ -1120,17 +1164,13 @@ impl FromStr for FwCfgItemList {
             .and_then(|s| s.strip_suffix(']'))
             .ok_or_else(|| FwCfgItemError::InvalidValue(s.to_string()))?;
 
-        let mut fw_cfg_items: Vec<FwCfgItem> = vec![];
-        let items: Vec<&str> = body.split(':').collect();
-        for item in items {
-            fw_cfg_items.push(
-                FwCfgItem::parse(item)
-                    .map_err(|_| FwCfgItemError::InvalidValue(item.to_string()))?,
-            );
-        }
-        Ok(FwCfgItemList {
-            item_list: fw_cfg_items,
-        })
+        let item_list = body
+            .split(':')
+            .map(|item| {
+                FwCfgItem::parse(item).map_err(|_| FwCfgItemError::InvalidValue(item.to_string()))
+            })
+            .collect::<Result<_, _>>()?;
+        Ok(FwCfgItemList { item_list })
     }
 }
 
@@ -1242,22 +1282,28 @@ impl ApplyLandlock for LandlockConfig {
 }
 
 #[serde_with::skip_serializing_none]
-#[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub struct VmConfig {
     #[serde(default)]
     pub cpus: CpusConfig,
     #[serde(default)]
     pub memory: MemoryConfig,
     pub payload: Option<PayloadConfig>,
-    pub rate_limit_groups: Option<Box<[RateLimiterGroupConfig]>>,
-    pub disks: Option<Vec<DiskConfig>>,
-    pub net: Option<Vec<NetConfig>>,
+    #[serde(default, skip_serializing_if = "<[_]>::is_empty")]
+    pub rate_limit_groups: Box<[RateLimiterGroupConfig]>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub disks: Vec<DiskConfig>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub net: Vec<NetConfig>,
     #[serde(default)]
     pub rng: RngConfig,
     pub balloon: Option<BalloonConfig>,
-    pub generic_vhost_user: Option<Vec<GenericVhostUserConfig>>,
-    pub fs: Option<Vec<FsConfig>>,
-    pub pmem: Option<Vec<PmemConfig>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub generic_vhost_user: Vec<GenericVhostUserConfig>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fs: Vec<FsConfig>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pmem: Vec<PmemConfig>,
     #[serde(default)]
     pub serial: SerialConfig,
     #[serde(default)]
@@ -1265,9 +1311,12 @@ pub struct VmConfig {
     #[cfg(target_arch = "x86_64")]
     #[serde(default)]
     pub debug_console: DebugConsoleConfig,
-    pub devices: Option<Vec<DeviceConfig>>,
-    pub user_devices: Option<Vec<UserDeviceConfig>>,
-    pub vdpa: Option<Vec<VdpaConfig>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub devices: Vec<DeviceConfig>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub user_devices: Vec<UserDeviceConfig>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub vdpa: Vec<VdpaConfig>,
     pub vsock: Option<VsockConfig>,
     #[cfg(feature = "pvmemcontrol")]
     #[serde(default)]
@@ -1276,7 +1325,8 @@ pub struct VmConfig {
     pub pvpanic: bool,
     #[serde(skip)]
     pub iommu: bool,
-    pub numa: Option<Box<[NumaConfig]>>,
+    #[serde(default, skip_serializing_if = "<[_]>::is_empty")]
+    pub numa: Box<[NumaConfig]>,
     #[serde(default)]
     pub watchdog: bool,
     #[serde(default)]
@@ -1284,22 +1334,14 @@ pub struct VmConfig {
     #[cfg(feature = "guest_debug")]
     #[serde(default)]
     pub gdb: bool,
-    pub pci_segments: Option<Box<[PciSegmentConfig]>>,
+    #[serde(default, skip_serializing_if = "<[_]>::is_empty")]
+    pub pci_segments: Box<[PciSegmentConfig]>,
     pub platform: Option<PlatformConfig>,
     pub tpm: Option<TpmConfig>,
-    // Preserved FDs are the ones that share the same life-time as its holding
-    // VmConfig instance, such as FDs for creating TAP devices.
-    // Preserved FDs will stay open as long as the holding VmConfig instance is
-    // valid, and will be closed when the holding VmConfig instance is destroyed.
-    //
-    // This is populated as devices are added at runtime. Removing them again
-    // causes the FDs to be closed early. This allows management software to
-    // gracefully clean up resources (e.g., libvirt closes tap devices).
-    #[serde(skip)]
-    pub preserved_fds: Option<HashSet<i32>>,
     #[serde(default)]
     pub landlock_enable: bool,
-    pub landlock_rules: Option<Box<[LandlockConfig]>>,
+    #[serde(default, skip_serializing_if = "<[_]>::is_empty")]
+    pub landlock_rules: Box<[LandlockConfig]>,
     #[cfg(feature = "ivshmem")]
     pub ivshmem: Option<IvshmemConfig>,
 }
@@ -1318,37 +1360,26 @@ impl VmConfig {
             landlock.add_rule_with_access(path, "r")?;
         }
 
-        if let Some(mem_zones) = &self.memory.zones {
-            for zone in mem_zones.iter() {
-                zone.apply_landlock(&mut landlock)?;
-            }
+        for zone in &self.memory.zones {
+            zone.apply_landlock(&mut landlock)?;
         }
 
-        let disks = &self.disks;
-        if let Some(disks) = disks {
-            for disk in disks.iter() {
-                disk.apply_landlock(&mut landlock)?;
-            }
+        for disk in &self.disks {
+            disk.apply_landlock(&mut landlock)?;
         }
 
         self.rng.apply_landlock(&mut landlock)?;
 
-        if let Some(fs_configs) = &self.fs {
-            for fs_config in fs_configs.iter() {
-                fs_config.apply_landlock(&mut landlock)?;
-            }
+        for fs_config in &self.fs {
+            fs_config.apply_landlock(&mut landlock)?;
         }
 
-        if let Some(generic_vhost_user_configs) = &self.generic_vhost_user {
-            for generic_vhost_user_config in generic_vhost_user_configs.iter() {
-                generic_vhost_user_config.apply_landlock(&mut landlock)?;
-            }
+        for generic_vhost_user_config in &self.generic_vhost_user {
+            generic_vhost_user_config.apply_landlock(&mut landlock)?;
         }
 
-        if let Some(pmem_configs) = &self.pmem {
-            for pmem_config in pmem_configs.iter() {
-                pmem_config.apply_landlock(&mut landlock)?;
-            }
+        for pmem_config in &self.pmem {
+            pmem_config.apply_landlock(&mut landlock)?;
         }
 
         self.console.apply_landlock(&mut landlock)?;
@@ -1359,24 +1390,20 @@ impl VmConfig {
             self.debug_console.apply_landlock(&mut landlock)?;
         }
 
-        if let Some(devices) = &self.devices {
+        if !self.devices.is_empty() {
             landlock.add_rule_with_access(Path::new("/dev/vfio/vfio"), "rw")?;
 
-            for device in devices.iter() {
+            for device in &self.devices {
                 device.apply_landlock(&mut landlock)?;
             }
         }
 
-        if let Some(user_devices) = &self.user_devices {
-            for user_devices in user_devices.iter() {
-                user_devices.apply_landlock(&mut landlock)?;
-            }
+        for user_device in &self.user_devices {
+            user_device.apply_landlock(&mut landlock)?;
         }
 
-        if let Some(vdpa_configs) = &self.vdpa {
-            for vdpa_config in vdpa_configs.iter() {
-                vdpa_config.apply_landlock(&mut landlock)?;
-            }
+        for vdpa_config in &self.vdpa {
+            vdpa_config.apply_landlock(&mut landlock)?;
         }
 
         if let Some(vsock_config) = &self.vsock {
@@ -1396,14 +1423,12 @@ impl VmConfig {
             tpm_config.apply_landlock(&mut landlock)?;
         }
 
-        if self.net.is_some() {
+        if !self.net.is_empty() {
             landlock.add_rule_with_access(Path::new("/dev/net/tun"), "rw")?;
         }
 
-        if let Some(landlock_rules) = &self.landlock_rules {
-            for landlock_rule in landlock_rules.iter() {
-                landlock_rule.apply_landlock(&mut landlock)?;
-            }
+        for landlock_rule in &self.landlock_rules {
+            landlock_rule.apply_landlock(&mut landlock)?;
         }
 
         landlock.restrict_self()?;

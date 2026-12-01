@@ -9,7 +9,7 @@ CLI_NAME="Cloud Hypervisor"
 CTR_IMAGE_TAG="ghcr.io/cloud-hypervisor/cloud-hypervisor"
 
 # Needs to match explicit version in docker-image.yaml workflow
-CTR_IMAGE_VERSION="20260522-0"
+CTR_IMAGE_VERSION="20261125-0"
 : "${CTR_IMAGE:=${CTR_IMAGE_TAG}:${CTR_IMAGE_VERSION}}"
 
 DOCKER_RUNTIME="docker"
@@ -22,6 +22,8 @@ CLH_CARGO_TARGET="${CLH_BUILD_DIR}/cargo_target"
 CLH_DOCKERFILE="${CLH_SCRIPTS_DIR}/../resources/Dockerfile"
 CLH_CTR_BUILD_DIR="/tmp/cloud-hypervisor-${USER}/ctr-build"
 CLH_INTEGRATION_WORKLOADS="${HOME}/workloads"
+CLH_CI_TMPFS_DIR="/tmp/cloud-hypervisor-${USER}/ci-tmpfs"
+CLH_CI_TMP_DIR="/tmp/cloud-hypervisor-${USER}/ci-tmp"
 
 # Container paths
 CTR_CLH_ROOT_DIR="/cloud-hypervisor"
@@ -257,12 +259,51 @@ copy_igvm_files() {
     fi
 }
 
-# Prepare the IGVM files needed for the confidential VM integration
-# tests. Copies the IGVM files from the source path to the workloads
-# directory.
+# Prepare the IGVM directory for confidential VM tests.
+# When running on KVM the image is generated in the container.
+# On MSHV the image is copied from the host.
 prepare_igvm_files() {
-    mkdir -p "$DEST_IGVM_FILES_PATH"
-    copy_igvm_files "$SRC_IGVM_FILES_PATH" "$DEST_IGVM_FILES_PATH"
+    exported_device="$(resolve_hypervisor_device "$hypervisor")"
+    if [ "$exported_device" = "/dev/kvm" ]; then
+        DEST_IGVM_FILES_PATH="$CLH_INTEGRATION_WORKLOADS/igvm_files-kvm"
+        mkdir -p "$DEST_IGVM_FILES_PATH" || die "Failed to create the KVM CVM directory"
+    else
+        DEST_IGVM_FILES_PATH="$CLH_INTEGRATION_WORKLOADS/igvm_files"
+        mkdir -p "$DEST_IGVM_FILES_PATH"
+        copy_igvm_files "$SRC_IGVM_FILES_PATH" "$DEST_IGVM_FILES_PATH"
+    fi
+}
+
+# Set up the XFS filesystem used as /tmp by the integration tests with --ci.
+# The tests copy guest images within it using reflinks, rather than each
+# taking a full copy in memory. It is backed by a tmpfs and removed again on
+# exit.
+setup_ci_tmp() {
+    # Remove a filesystem left behind by an earlier run that was killed.
+    teardown_ci_tmp
+    trap teardown_ci_tmp EXIT
+
+    local image="$CLH_CI_TMPFS_DIR/xfs.img"
+    local loop_device
+
+    mkdir -p "$CLH_CI_TMPFS_DIR" "$CLH_CI_TMP_DIR" || die "Failed to create the CI tmp directories"
+    sudo mount -t tmpfs -o size=50% tmpfs "$CLH_CI_TMPFS_DIR" || die "Failed to mount the CI tmpfs"
+    # An image filling the tmpfs makes XFS run out of space before the tmpfs.
+    truncate -s "$(findmnt -bno SIZE "$CLH_CI_TMPFS_DIR")" "$image" || die "Failed to create the CI XFS image"
+    sudo mkfs.xfs -q -m reflink=1 "$image" || die "Failed to create the CI XFS filesystem"
+    loop_device=$(sudo losetup --find --show --direct-io=on "$image") || die "Failed to attach the CI XFS image"
+    # Discarding the blocks of deleted files frees their memory in the tmpfs.
+    sudo mount -o discard "$loop_device" "$CLH_CI_TMP_DIR" || die "Failed to mount the CI XFS filesystem"
+    sudo chmod 1777 "$CLH_CI_TMP_DIR" || die "Failed to set the CI tmp directory permissions"
+    say "Using $(findmnt -rno FSTYPE,SOURCE "$CLH_CI_TMP_DIR") backed by $image for /tmp"
+}
+
+teardown_ci_tmp() {
+    mountpoint -q "$CLH_CI_TMP_DIR" && sudo umount "$CLH_CI_TMP_DIR"
+    sudo losetup -j "$CLH_CI_TMPFS_DIR/xfs.img" | cut -d : -f 1 | while read -r loop_device; do
+        sudo losetup -d "$loop_device"
+    done
+    mountpoint -q "$CLH_CI_TMPFS_DIR" && sudo umount "$CLH_CI_TMPFS_DIR"
 }
 
 cmd_help() {
@@ -276,13 +317,15 @@ cmd_help() {
     echo ""
     echo "Available commands:"
     echo ""
-    echo "    build [--debug|--release] [--libc musl|gnu] [-- [<cargo args>]]"
+    echo "    build [--debug|--release] [--libc musl|gnu] [--features <features>] [-- [<cargo args>]]"
     echo "        Build the Cloud Hypervisor binaries."
     echo "        --debug               Build the debug binaries. This is the default."
     echo "        --release             Build the release binaries."
     echo "        --libc                Select the C library Cloud Hypervisor will be built against. Default is gnu"
     echo "        --volumes             Hash separated volumes to be exported. Example --volumes /mnt:/mnt#/myvol:/myvol"
     echo "        --hypervisor          Underlying hypervisor. Options kvm, mshv. Auto-detected from the host device node when omitted."
+    echo "        --features            Additional cargo features to build with."
+    echo "        --runtime             Container runtime. Options docker, podman. Default is docker"
     echo ""
     echo "    tests [<test type (see below)>] [--libc musl|gnu] [-- [<test scripts args>] [-- [<test binary args>]]] "
     echo "        Run the Cloud Hypervisor tests."
@@ -298,6 +341,7 @@ cmd_help() {
     echo "        --volumes                    Hash separated volumes to be exported. Example --volumes /mnt:/mnt#/myvol:/myvol"
     echo "        --hypervisor                 Underlying hypervisor. Options kvm, mshv. Auto-detected from the host device node when omitted."
     echo "        --vm-type                    Type of VM to run. Options regular, confidential"
+    echo "        --ci                         Use an XFS filesystem on a tmpfs as /tmp so that copies of guest images are reflinks. Needs sudo and xfsprogs."
     echo "        --all                        Run all tests."
     echo ""
     echo "    build-container [--type]"
@@ -310,7 +354,7 @@ cmd_help() {
     echo "        Run the development container into an interactive, privileged BASH shell."
     echo "        --volumes             Hash separated volumes to be exported. Example --volumes /mnt:/mnt#/myvol:/myvol"
     echo ""
-    echo "    fetch-workloads [--test TEST] [--verify-only]"
+    echo "    fetch-workloads [--test TEST]... [--verify-only]"
     echo "        Download workload assets needed for integration tests."
     echo ""
     echo "    help"
@@ -429,6 +473,7 @@ cmd_tests() {
     integration_cvm=false
     metrics=false
     coverage=false
+    ci=false
     libc="gnu"
     arg_vols=""
     hypervisor=""
@@ -446,6 +491,7 @@ cmd_tests() {
         "--integration-cvm") { integration_cvm=true; } ;;
         "--metrics") { metrics=true; } ;;
         "--coverage") { coverage=true; } ;;
+        "--ci") { ci=true; } ;;
         "--libc")
             shift
             [[ "$1" =~ ^(musl|gnu)$ ]] ||
@@ -497,10 +543,25 @@ cmd_tests() {
 
     process_volumes_args
 
-    # Fetch workload assets on the host before launching the container.
-    say "Fetching workloads..."
-    python3 "$CLH_SCRIPTS_DIR/fetch_workloads.py" \
-        --workloads-dir "$CLH_INTEGRATION_WORKLOADS" || die "Failed to fetch workloads"
+    local workload_args=()
+    [ "$integration" = true ] && workload_args+=(--test integration)
+    [ "$integration_vfio" = true ] && workload_args+=(--test vfio)
+    [ "$integration_windows" = true ] && workload_args+=(--test windows)
+    [ "$integration_rate_limiter" = true ] && workload_args+=(--test rate-limiter)
+    [ "$metrics" = true ] && workload_args+=(--test metrics)
+    if [ "$integration_cvm" = true ]; then
+        if [ "$exported_device" = /dev/mshv ]; then
+            # MSHV uses a prebuilt IGVM from the host.
+            workload_args+=(--test cvm-mshv)
+        else
+            workload_args+=(--test cvm)
+        fi
+    fi
+    if ((${#workload_args[@]})); then
+        say "Fetching workloads..."
+        python3 "$CLH_SCRIPTS_DIR/fetch_workloads.py" "${workload_args[@]}" \
+            --workloads-dir "$CLH_INTEGRATION_WORKLOADS" || die "Failed to fetch workloads"
+    fi
 
     target="$(uname -m)-unknown-linux-${libc}"
 
@@ -572,11 +633,16 @@ cmd_tests() {
     fi
 
     # Extend common_args with integration-specific runtime settings.
+    local tmp_args=(--mount "type=tmpfs,destination=/tmp")
+    if [ "$ci" = true ]; then
+        setup_ci_tmp
+        tmp_args=(--volume "$CLH_CI_TMP_DIR:/tmp")
+    fi
     common_args+=(
         --privileged
         --ipc=host
         --net="$CTR_CLH_NET"
-        "--mount" "type=tmpfs,destination=/tmp"
+        "${tmp_args[@]}"
         --volume /dev:/dev
         --volume "$CLH_INTEGRATION_WORKLOADS:$CTR_CLH_INTEGRATION_WORKLOADS"
     )

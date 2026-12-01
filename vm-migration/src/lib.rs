@@ -53,8 +53,8 @@ pub enum UffdError {
     #[error("Failed to spawn handler thread")]
     SpawnThread(#[source] io::Error),
 
-    #[error("Handler terminated before startup completed")]
-    HandlerStartup,
+    #[error("Handler {index} terminated before startup completed")]
+    HandlerStartup { index: usize },
 
     #[error("Handler failed after startup")]
     HandlerFailed(#[source] io::Error),
@@ -94,9 +94,6 @@ pub enum MigratableError {
 
     #[error("Failed to retrieve dirty ranges for migratable component")]
     DirtyLog(#[source] anyhow::Error),
-
-    #[error("Failed to cancel migration")]
-    CancelMigration(#[source] anyhow::Error),
 
     #[error("Failed to start migration for migratable component")]
     StartMigration(#[source] anyhow::Error),

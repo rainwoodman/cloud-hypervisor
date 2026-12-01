@@ -30,14 +30,13 @@ use linux_loader::loader::elf::start_info::{
 use log::{debug, error, info};
 use thiserror::Error;
 use vm_memory::{
-    Address, Bytes, GuestAddress, GuestAddressSpace, GuestMemoryAtomic, GuestMemoryBackend,
-    GuestMemoryRegion,
+    Address, Bytes, GuestAddress, GuestAddressSpace, GuestMemoryBackend, GuestMemoryRegion,
 };
 
 use crate::smbios::SmbiosConfig;
 use crate::x86_64::cpu_profile::CpuProfile;
 use crate::x86_64::cpu_profile::cpuid_adjustments::MissingCpuidEntriesError;
-use crate::{GuestMemoryMmap, InitramfsConfig, RegionType, smbios};
+use crate::{GuestMemory, InitramfsConfig, RegionType, smbios};
 
 // While modern architectures support more than 255 CPUs via x2APIC,
 // legacy devices such as mptable support at most 254 CPUs.
@@ -61,6 +60,8 @@ const AMX_COMPLEX: u8 = 8; // AMX tile computation on complex numbers
 const AMX_TILECFG_BIT: u8 = 17; // AMX tile cfg state component bit
 const AMX_TILEDATA_BIT: u8 = 18; // AMX tile data state component bit
 
+const EFER_LMSLE_UNSUPPORTED_BIT: u8 = 20;
+
 // Cache descriptor fields in EAX of the CPUID 0x4 (Intel) and
 // 0x8000001d (AMD) subleaves. The core IDs field exists on 0x4 only.
 const CACHE_TYPE_MASK: u32 = 0x1f;
@@ -71,6 +72,12 @@ const CACHE_CORE_IDS_MASK: u32 = 0x3f;
 
 // KVM feature bits
 const KVM_FEATURE_MSI_EXT_DEST_ID: u8 = 15;
+
+// KVM hint bits (EDX of leaf 0x4000_0001)
+const KVM_HINTS_REALTIME: u8 = 0;
+
+const SVM_FEATURES_LEAF: u32 = 0x8000_000a;
+const EXTENDED_FEATURE_IDENTIFICATION2_LEAF: u32 = 0x8000_0021;
 
 pub const _NSIG: i32 = 65;
 
@@ -91,8 +98,10 @@ const E820_RESERVED: u32 = 2;
 pub struct CpuidConfig {
     pub phys_bits: u8,
     pub kvm_hyperv: bool,
+    pub kvm_hint_realtime: bool,
     pub amx: bool,
-    pub cpuid_overrides: Vec<CpuidOverride>,
+    pub nested: bool,
+    pub cpuid_overrides: Box<[CpuidOverride]>,
 }
 
 #[derive(Debug, Error)]
@@ -119,11 +128,11 @@ pub enum Error {
 
     /// Failed to set supported CPUs.
     #[error("Failed to set supported CPUs")]
-    SetSupportedCpusFailed(#[source] anyhow::Error),
+    SetSupportedCpusFailed(#[source] HypervisorCpuError),
 
     /// Cannot set the local interruption due to bad configuration.
     #[error("Cannot set the local interruption due to bad configuration")]
-    LocalIntConfiguration(#[source] anyhow::Error),
+    LocalIntConfiguration(#[source] HypervisorCpuError),
 
     /// Error setting up SMBIOS table
     #[error("Error setting up SMBIOS table")]
@@ -567,6 +576,24 @@ impl CpuidFeatureEntry {
                 feature_reg: CpuidReg::EDX,
                 compatible_check: CpuidCompatibleCheck::BitwiseSubset,
             },
+            CpuidFeatureEntry {
+                function: 0x8000_0008,
+                index: 0,
+                feature_reg: CpuidReg::EBX,
+                compatible_check: CpuidCompatibleCheck::BitwiseSubset,
+            },
+            CpuidFeatureEntry {
+                function: EXTENDED_FEATURE_IDENTIFICATION2_LEAF,
+                index: 0,
+                feature_reg: CpuidReg::ECX,
+                compatible_check: CpuidCompatibleCheck::BitwiseSubset,
+            },
+            CpuidFeatureEntry {
+                function: SVM_FEATURES_LEAF,
+                index: 0,
+                feature_reg: CpuidReg::EDX,
+                compatible_check: CpuidCompatibleCheck::BitwiseSubset,
+            },
             // KVM CPUID bits: https://www.kernel.org/doc/html/latest/virt/kvm/x86/cpuid.html
             // Leaf 0x4000_0000, EAX/EBX/ECX/EDX, KVM CPUID SIGNATURE
             CpuidFeatureEntry {
@@ -659,13 +686,87 @@ impl CpuidFeatureEntry {
     pub fn check_cpuid_compatibility(
         src_vm_cpuid: &[CpuIdEntry],
         dest_vm_cpuid: &[CpuIdEntry],
+        nested: bool,
     ) -> Result<(), Error> {
         Self::check_cpuid_compatibility_with_descriptions(
             src_vm_cpuid,
             "source VM",
             dest_vm_cpuid,
             "destination VM",
+            nested,
         )
+    }
+
+    fn extended_feature_identification2_eax_compatible(
+        src_vm_cpuid: &[CpuIdEntry],
+        src_description: &str,
+        dest_vm_cpuid: &[CpuIdEntry],
+        dest_description: &str,
+    ) -> bool {
+        // Defeatures need a superset check
+        const FS_GS_BASE_WRITE_NOT_SERIALIZING_MASK: u32 = 1 << 1;
+        const NO_SMM_CTL_MSR: u32 = 1 << 9;
+        const SUPERSET_EQ_MASK: u32 = FS_GS_BASE_WRITE_NOT_SERIALIZING_MASK | NO_SMM_CTL_MSR;
+
+        // The following require equality checks
+        const NULL_SELECT_CLEARS_BASE: u32 = 1 << 6;
+        const OPCODE_RECLAIM: u32 = 1 << 16;
+        // For now we apply caution and also require equality for the currently reserved bits
+        const RESERVED_MASK: u32 = (1 << 4) | (1 << 25) | (1 << 26);
+        const EQ_MASK: u32 = NULL_SELECT_CLEARS_BASE | OPCODE_RECLAIM | RESERVED_MASK;
+
+        // These should be ignored
+        const L2_TLB_SIZE_X32: u32 = 1 << 14;
+
+        const SUBSET_EQ_MASK: u32 = !(SUPERSET_EQ_MASK | EQ_MASK | L2_TLB_SIZE_X32);
+
+        let find_value = |entry: &CpuIdEntry| {
+            (entry.function == EXTENDED_FEATURE_IDENTIFICATION2_LEAF && entry.index == 0)
+                .then_some(entry.eax)
+        };
+        let src_vm_value = src_vm_cpuid.iter().find_map(find_value).unwrap_or(0);
+        let dest_vm_value = dest_vm_cpuid.iter().find_map(find_value).unwrap_or(0);
+        let mut compatible = true;
+
+        let log_error = |check: &str, src_val: u32, dest_val: u32, mask: u32| {
+            error!(
+                "Detected incompatible CPUID entry: leaf={EXTENDED_FEATURE_IDENTIFICATION2_LEAF:#04x} (subleaf=0), register=EAX, check_mask={mask:#04x} \
+                    compatible_check='{check}', {src_description} masked_feature='{src_val:#04x}', {dest_description} masked_feature='{dest_val:#04x}'.",
+            );
+        };
+
+        // Equality check
+        {
+            let src_value = src_vm_value & EQ_MASK;
+            let dest_value = dest_vm_value & EQ_MASK;
+            if src_value != dest_value {
+                compatible = false;
+                log_error("equality", src_value, dest_value, EQ_MASK);
+            }
+        }
+        // Superset check
+        {
+            let src_value = src_vm_value & SUPERSET_EQ_MASK;
+            let dest_value = dest_vm_value & SUPERSET_EQ_MASK;
+            let different_bits = src_value ^ dest_value;
+            let only_in_dest = dest_value & different_bits;
+            if only_in_dest != 0 {
+                compatible = false;
+                log_error("superset", src_value, dest_value, SUPERSET_EQ_MASK);
+            }
+        }
+        // Subset check
+        {
+            let src_value = src_vm_value & SUBSET_EQ_MASK;
+            let dest_value = dest_vm_value & SUBSET_EQ_MASK;
+            let different_bits = src_value ^ dest_value;
+            let only_in_src = src_value & different_bits;
+            if only_in_src != 0 {
+                compatible = false;
+                log_error("subset", src_value, dest_value, SUBSET_EQ_MASK);
+            }
+        }
+        compatible
     }
 
     /// Similar to `check_cpuid_compatibility`, but with the possibility to change
@@ -675,6 +776,7 @@ impl CpuidFeatureEntry {
         src_description: &str,
         dest_vm_cpuid: &[CpuIdEntry],
         dest_description: &str,
+        nested: bool,
     ) -> Result<(), Error> {
         let feature_entry_list = &Self::checked_feature_entry_list();
         let src_vm_features = Self::get_features_from_cpuid(src_vm_cpuid, feature_entry_list);
@@ -689,9 +791,23 @@ impl CpuidFeatureEntry {
             .enumerate()
         {
             let entry = &feature_entry_list[i];
+
+            if entry.function == SVM_FEATURES_LEAF && (!nested) {
+                // This leaf is only relevant in the case of nested virtualization
+                continue;
+            }
+
             let entry_compatible = match entry.compatible_check {
                 CpuidCompatibleCheck::BitwiseSubset => {
-                    let different_feature_bits = src_vm_feature ^ dest_vm_feature;
+                    let mut different_feature_bits = src_vm_feature ^ dest_vm_feature;
+
+                    if entry.function == 0x8000_0008
+                        && entry.index == 0
+                        && entry.feature_reg == CpuidReg::EBX
+                    {
+                        // Ignore obsolete defeature bit
+                        different_feature_bits &= !(1 << EFER_LMSLE_UNSUPPORTED_BIT);
+                    }
                     let src_vm_feature_bits_only = different_feature_bits & src_vm_feature;
                     src_vm_feature_bits_only == 0
                 }
@@ -713,6 +829,13 @@ impl CpuidFeatureEntry {
                 compatible = false;
             }
         }
+
+        compatible &= Self::extended_feature_identification2_eax_compatible(
+            src_vm_cpuid,
+            src_description,
+            dest_vm_cpuid,
+            dest_description,
+        );
 
         if compatible {
             info!("No CPU incompatibility detected.");
@@ -739,11 +862,8 @@ pub fn generate_common_cpuid(
     config: &CpuidConfig,
     cpu_profile: Option<&CpuProfile>,
 ) -> super::Result<Vec<CpuIdEntry>> {
-    #[allow(unused_unsafe)]
-    // SAFETY: cpuid called with valid leaves
-    if unsafe { x86_64::__cpuid(1) }.ecx & (1 << HYPERVISOR_ECX_BIT) == 1 << HYPERVISOR_ECX_BIT {
-        // SAFETY: cpuid called with valid leaves
-        let hypervisor_cpuid = unsafe { x86_64::__cpuid(0x4000_0000) };
+    if x86_64::__cpuid(1).ecx & (1 << HYPERVISOR_ECX_BIT) == 1 << HYPERVISOR_ECX_BIT {
+        let hypervisor_cpuid = x86_64::__cpuid(0x4000_0000);
 
         let mut identifier: [u8; 12] = [0; 12];
         identifier[0..4].copy_from_slice(&hypervisor_cpuid.ebx.to_le_bytes()[..]);
@@ -774,9 +894,7 @@ pub fn generate_common_cpuid(
     // Copy CPU identification string
     for i in 0x8000_0002..=0x8000_0004 {
         cpuid.retain(|c| c.function != i);
-        // SAFETY: call cpuid with valid leaves
-        #[allow(unused_unsafe)]
-        let leaf = unsafe { x86_64::__cpuid(i) };
+        let leaf = x86_64::__cpuid(i);
         cpuid.push(CpuIdEntry {
             function: i,
             eax: leaf.eax,
@@ -816,6 +934,7 @@ pub fn generate_common_cpuid(
             "CPU Profile",
             &cpuid_host,
             "Host VM",
+            config.nested,
         )
         .map_err(|_| Error::CpuProfileCpuidIncompatibility)?;
         cpuid_profile
@@ -931,7 +1050,6 @@ fn required_common_cpuid_updates(
 
     // Update some existing CPUID
     for entry in cpuid.iter_mut() {
-        #[allow(unused_unsafe)]
         match entry.function {
             // Clear AMX related bits if the AMX feature is not enabled
             0x7 if !config.amx => {
@@ -964,11 +1082,9 @@ fn required_common_cpuid_updates(
                     && entry.ebx == 0
                     && entry.ecx == 0
                     && entry.edx == 0
-                    // SAFETY: cpuid called with valid leaves
-                    && unsafe { x86_64::__cpuid(0x8000_0000).eax } >= 0x8000_0005 =>
+                    && x86_64::__cpuid(0x8000_0000).eax >= 0x8000_0005 =>
             {
-                // SAFETY: cpuid called with valid leaves
-                let leaf = unsafe { x86_64::__cpuid(0x8000_0005) };
+                let leaf = x86_64::__cpuid(0x8000_0005);
                 entry.eax = leaf.eax;
                 entry.ebx = leaf.ebx;
                 entry.ecx = leaf.ecx;
@@ -980,11 +1096,9 @@ fn required_common_cpuid_updates(
                     && entry.ebx == 0
                     && entry.ecx == 0
                     && entry.edx == 0
-                    // SAFETY: cpuid called with valid leaves
-                    && unsafe { x86_64::__cpuid(0x8000_0000).eax } >= 0x8000_0006 =>
+                    && x86_64::__cpuid(0x8000_0000).eax >= 0x8000_0006 =>
             {
-                // SAFETY: cpuid called with valid leaves
-                let leaf = unsafe { x86_64::__cpuid(0x8000_0006) };
+                let leaf = x86_64::__cpuid(0x8000_0006);
                 entry.eax = leaf.eax;
                 entry.ebx = leaf.ebx;
                 entry.ecx = leaf.ecx;
@@ -1000,6 +1114,11 @@ fn required_common_cpuid_updates(
                 // Enable KVM_FEATURE_MSI_EXT_DEST_ID. This allows the guest to target
                 // device interrupts to cpus with APIC IDs > 254 without interrupt remapping.
                 entry.eax |= 1 << KVM_FEATURE_MSI_EXT_DEST_ID;
+
+                // Advertise that every vCPU owns a dedicated host CPU
+                if config.kvm_hint_realtime {
+                    entry.edx |= 1 << KVM_HINTS_REALTIME;
+                }
             }
             _ => {}
         }
@@ -1074,7 +1193,7 @@ fn required_common_cpuid_updates(
 pub fn configure_vcpu(
     vcpu: &dyn hypervisor::Vcpu,
     id: u32,
-    boot_setup: Option<(EntryPoint, &GuestMemoryAtomic<GuestMemoryMmap>)>,
+    boot_setup: Option<(EntryPoint, &GuestMemory)>,
     cpuid: Vec<CpuIdEntry>,
     kvm_hyperv: bool,
     cpu_vendor: CpuVendor,
@@ -1124,9 +1243,7 @@ pub fn configure_vcpu(
     // The TSC frequency CPUID leaf should not be included when running with HyperV emulation
     if !kvm_hyperv && let Some(tsc_khz) = vcpu.tsc_khz().map_err(Error::GetTscFrequency)? {
         // Need to check that the TSC doesn't vary with dynamic frequency
-        #[allow(unused_unsafe)]
-        // SAFETY: cpuid called with valid leaves
-        if unsafe { x86_64::__cpuid(0x8000_0007) }.edx & (1u32 << INVARIANT_TSC_EDX_BIT) > 0 {
+        if x86_64::__cpuid(0x8000_0007).edx & (1u32 << INVARIANT_TSC_EDX_BIT) > 0 {
             CpuidPatch::set_cpuid_reg(&mut cpuid, 0x4000_0000, None, CpuidReg::EAX, 0x4000_0010);
             cpuid.retain(|c| c.function != 0x4000_0010);
             cpuid.push(CpuIdEntry {
@@ -1144,7 +1261,7 @@ pub fn configure_vcpu(
     }
 
     vcpu.set_cpuid2(&cpuid)
-        .map_err(|e| Error::SetSupportedCpusFailed(e.into()))?;
+        .map_err(Error::SetSupportedCpusFailed)?;
 
     if kvm_hyperv {
         vcpu.enable_hyperv_synic().unwrap();
@@ -1161,12 +1278,12 @@ pub fn configure_vcpu(
             // there are 256 vCPUs in a flat hierarchy (i.e. max x2apic ID is 255),
             // so we need to enable x2apic in this case as well.
             let enable_x2_apic_mode = get_max_x2apic_id(topology) > MAX_SUPPORTED_CPUS_LEGACY;
-            regs::setup_sregs(&guest_memory.memory(), vcpu, enable_x2_apic_mode)
+            regs::setup_sregs(&*guest_memory.memory(), vcpu, enable_x2_apic_mode)
                 .map_err(Error::SregsConfiguration)?;
         }
         regs::setup_fpu(vcpu).map_err(Error::FpuConfiguration)?;
     }
-    interrupts::set_lint(vcpu).map_err(|e| Error::LocalIntConfiguration(e.into()))?;
+    interrupts::set_lint(vcpu).map_err(Error::LocalIntConfiguration)?;
     Ok(())
 }
 
@@ -1227,8 +1344,8 @@ pub fn arch_memory_regions() -> Vec<(GuestAddress, usize, RegionType)> {
 /// * `cmdline_size` - Size of the kernel command line in bytes including the null terminator.
 /// * `num_cpus` - Number of virtual CPUs the guest will have.
 #[expect(clippy::too_many_arguments)]
-pub fn configure_system(
-    guest_mem: &GuestMemoryMmap,
+pub fn configure_system<M: GuestMemoryBackend>(
+    guest_mem: &M,
     cmdline_addr: GuestAddress,
     cmdline_size: usize,
     initramfs: &Option<InitramfsConfig>,
@@ -1274,7 +1391,7 @@ type RamRange = (u64, u64);
 
 /// Returns usable physical memory ranges for the guest
 /// These should be used to create e820_RAM memory maps
-pub fn generate_ram_ranges(guest_mem: &GuestMemoryMmap) -> super::Result<Vec<RamRange>> {
+pub fn generate_ram_ranges<M: GuestMemoryBackend>(guest_mem: &M) -> super::Result<Vec<RamRange>> {
     // Merge continuous memory regions into one region.
     // Note: memory regions from "GuestMemoryBackend" are sorted and non-zero sized.
     let ram_regions = {
@@ -1354,8 +1471,8 @@ pub fn generate_ram_ranges(guest_mem: &GuestMemoryMmap) -> super::Result<Vec<Ram
 
 /// Generate the E820 entries shared by direct boot and fw_cfg.
 /// Each entry is (base, size, type).
-pub fn generate_e820_memory_map(
-    guest_mem: &GuestMemoryMmap,
+pub fn generate_e820_memory_map<M: GuestMemoryBackend>(
+    guest_mem: &M,
 ) -> super::Result<Vec<(u64, u64, u32)>> {
     let mut entries = vec![(0, layout::EBDA_START.0, E820_RAM)];
     entries.extend(
@@ -1375,8 +1492,8 @@ pub fn generate_e820_memory_map(
     Ok(entries)
 }
 
-fn configure_pvh(
-    guest_mem: &GuestMemoryMmap,
+fn configure_pvh<M: GuestMemoryBackend>(
+    guest_mem: &M,
     cmdline_addr: GuestAddress,
     initramfs: &Option<InitramfsConfig>,
     rsdp_addr: Option<GuestAddress>,
@@ -1461,8 +1578,8 @@ fn configure_pvh(
     Ok(())
 }
 
-fn configure_32bit_entry(
-    guest_mem: &GuestMemoryMmap,
+fn configure_32bit_entry<M: GuestMemoryBackend>(
+    guest_mem: &M,
     cmdline_addr: GuestAddress,
     cmdline_size: usize,
     initramfs: &Option<InitramfsConfig>,
@@ -1538,8 +1655,8 @@ fn add_memmap_entry(memmap: &mut Vec<hvm_memmap_table_entry>, addr: u64, size: u
 }
 
 /// Returns the memory address where the initramfs could be loaded.
-pub fn initramfs_load_addr(
-    guest_mem: &GuestMemoryMmap,
+pub fn initramfs_load_addr<M: GuestMemoryBackend>(
+    guest_mem: &M,
     initramfs_size: usize,
 ) -> super::Result<u64> {
     let first_region = guest_mem
@@ -1557,17 +1674,13 @@ pub fn initramfs_load_addr(
 }
 
 pub fn get_host_cpu_phys_bits(_hypervisor: &dyn hypervisor::Hypervisor) -> u8 {
-    // SAFETY: call cpuid with valid leaves
-    #[allow(unused_unsafe)]
-    unsafe {
-        let leaf = x86_64::__cpuid(0x8000_0000);
+    let leaf = x86_64::__cpuid(0x8000_0000);
 
-        if leaf.eax >= 0x8000_0008 {
-            let leaf = x86_64::__cpuid(0x8000_0008);
-            (leaf.eax & 0xff) as u8
-        } else {
-            36
-        }
+    if leaf.eax >= 0x8000_0008 {
+        let leaf = x86_64::__cpuid(0x8000_0008);
+        (leaf.eax & 0xff) as u8
+    } else {
+        36
     }
 }
 
@@ -1755,6 +1868,7 @@ fn update_cpuid_topology(
 #[cfg(test)]
 mod tests {
     use linux_loader::loader::bootparam::boot_e820_entry;
+    use vm_allocator::GuestMemory;
 
     use super::*;
 
@@ -1842,6 +1956,47 @@ mod tests {
     }
 
     #[test]
+    fn extended_feature_identification2_zen4_to_5() {
+        let zen4_values = &[CpuIdEntry {
+            function: EXTENDED_FEATURE_IDENTIFICATION2_LEAF,
+            index: 0,
+            flags: 0,
+            eax: 0x18020367,
+            ebx: 0x00000000,
+            ecx: 0x00000000,
+            edx: 0x00000000,
+        }];
+
+        let zen5_values = &[CpuIdEntry {
+            function: EXTENDED_FEATURE_IDENTIFICATION2_LEAF,
+            index: 0,
+            flags: 0,
+            eax: 0x59120367,
+            ebx: 0x00000000,
+            ecx: 0x00000006,
+            edx: 0x00000000,
+        }];
+
+        let zen_4_to_5_compatibility =
+            CpuidFeatureEntry::extended_feature_identification2_eax_compatible(
+                zen4_values,
+                "Zen 4 src",
+                zen5_values,
+                "Zen 5 dest",
+            );
+        assert!(zen_4_to_5_compatibility);
+
+        let zen5_to_4_compatibility =
+            CpuidFeatureEntry::extended_feature_identification2_eax_compatible(
+                zen5_values,
+                "Zen 5 src",
+                zen4_values,
+                "Zen 4 dest",
+            );
+        assert!(!zen5_to_4_compatibility);
+    }
+
+    #[test]
     fn regions_base_addr() {
         let regions = arch_memory_regions();
         assert_eq!(6, regions.len());
@@ -1864,9 +2019,11 @@ mod tests {
     #[test]
     fn test_system_configuration() {
         let no_vcpus = 4;
-        let gm = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x10000)]).unwrap();
+        let gm = GuestMemory::from_ranges(&[(GuestAddress(0), 0x10000)])
+            .unwrap()
+            .memory();
         let config_err = configure_system(
-            &gm,
+            &*gm,
             GuestAddress(0),
             0,
             &None,
@@ -1885,10 +2042,10 @@ mod tests {
             .filter(|r| r.2 == RegionType::Ram && r.0 < layout::RAM_64BIT_START)
             .map(|r| (r.0, r.1))
             .collect();
-        let gm = GuestMemoryMmap::from_ranges(&ram_regions).unwrap();
+        let gm = GuestMemory::from_ranges(&ram_regions).unwrap().memory();
 
         configure_system(
-            &gm,
+            &*gm,
             GuestAddress(0),
             0,
             &None,
@@ -1913,9 +2070,9 @@ mod tests {
                 }
             })
             .collect();
-        let gm = GuestMemoryMmap::from_ranges(&ram_regions).unwrap();
+        let gm = GuestMemory::from_ranges(&ram_regions).unwrap().memory();
         configure_system(
-            &gm,
+            &*gm,
             GuestAddress(0),
             0,
             &None,
@@ -1928,7 +2085,7 @@ mod tests {
         .unwrap();
 
         configure_system(
-            &gm,
+            &*gm,
             GuestAddress(0),
             0,
             &None,
@@ -1943,7 +2100,7 @@ mod tests {
 
     #[test]
     fn test_generate_e820_memory_map() {
-        let gm = GuestMemoryMmap::from_ranges(&[
+        let gm = GuestMemory::from_ranges(&[
             (GuestAddress(0), 2 << 20),
             (layout::RAM_64BIT_START, 2 << 20),
             (layout::RAM_64BIT_START.unchecked_add(4 << 20), 2 << 20),
@@ -1953,10 +2110,11 @@ mod tests {
                 2 << 20,
             ),
         ])
-        .unwrap();
+        .unwrap()
+        .memory();
 
         assert_eq!(
-            generate_e820_memory_map(&gm).unwrap(),
+            generate_e820_memory_map(&*gm).unwrap(),
             vec![
                 (0, layout::EBDA_START.0, E820_RAM),
                 (layout::HIGH_RAM_START.0, 1 << 20, E820_RAM),
@@ -2249,5 +2407,33 @@ mod tests {
         update_cpuid_topology(&mut cpuid, 2, 3000, 1, 1, CpuVendor::Intel, 0);
 
         assert_eq!(sharing_field(&cpuid, 0x4, 3), 0xfff);
+    }
+
+    #[test]
+    fn test_kvm_hint_realtime() {
+        fn kvm_features_edx(kvm_hint_realtime: bool) -> u32 {
+            let cpuid = vec![CpuIdEntry {
+                function: 0x4000_0001,
+                ..Default::default()
+            }];
+            let config = CpuidConfig {
+                phys_bits: 46,
+                kvm_hyperv: false,
+                kvm_hint_realtime,
+                amx: false,
+                nested: false,
+                cpuid_overrides: Box::new([]),
+            };
+            let updated = required_common_cpuid_updates(
+                cpuid,
+                &config,
+                #[cfg(feature = "kvm")]
+                hypervisor::HypervisorType::Kvm,
+            );
+            CpuidPatch::get_cpuid_reg(&updated, 0x4000_0001, Some(0), CpuidReg::EDX).unwrap()
+        }
+
+        assert_eq!(kvm_features_edx(true), 1 << KVM_HINTS_REALTIME);
+        assert_eq!(kvm_features_edx(false), 0);
     }
 }

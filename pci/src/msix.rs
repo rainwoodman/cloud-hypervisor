@@ -6,16 +6,15 @@
 use std::sync::{Arc, Mutex};
 use std::{io, result};
 
-use byteorder::{ByteOrder, LittleEndian};
 use log::{debug, error};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use vm_device::interrupt::{
     self, InterruptIndex, InterruptSourceConfig, InterruptSourceGroup, MsiIrqSourceConfig,
 };
-use vm_memory::ByteValued;
 use vm_migration::{MigratableError, Pausable, Snapshot, Snapshottable};
 use vmm_sys_util::eventfd::EventFd;
+use zerocopy::{FromBytes, Immutable, IntoBytes};
 
 use crate::{PciCapability, PciCapabilityId};
 
@@ -98,7 +97,7 @@ impl InterruptSourceGroup for MaybeMutInterruptSourceGroup {
     impl_method! {
         fn trigger(&self, index: InterruptIndex) -> interrupt::Result<()>;
 
-        fn notifier(&self, index: InterruptIndex) -> Option<EventFd>;
+        fn notifier(&self, index: InterruptIndex) -> io::Result<Option<EventFd>>;
 
         fn update(
             &self,
@@ -120,6 +119,7 @@ impl MaybeMutInterruptSourceGroup {
         vm: &dyn hypervisor::Vm,
     ) -> io::Result<()> {
         match self {
+            #[expect(clippy::panic, reason = "device programming error")]
             Self::Immutable(_) => panic!(
                 "Attempted to set a notifier of an immutable source.  You must mark your device as needing a mutable source by having sets_irqfd() return true."
             ),
@@ -300,7 +300,7 @@ impl MsixConfig {
                 };
 
                 debug!("MSI_R TABLE offset 0x{offset:x} data 0x{value:x}");
-                LittleEndian::write_u32(data, value);
+                data.copy_from_slice(&value.to_le_bytes());
             }
             8 => {
                 let value = match modulo_offset {
@@ -319,7 +319,7 @@ impl MsixConfig {
                 };
 
                 debug!("MSI_R TABLE offset 0x{offset:x} data 0x{value:x}");
-                LittleEndian::write_u64(data, value);
+                data.copy_from_slice(&value.to_le_bytes());
             }
             _ => {
                 debug!("invalid data length");
@@ -349,7 +349,7 @@ impl MsixConfig {
 
         match data.len() {
             4 => {
-                let value = LittleEndian::read_u32(data);
+                let value = u32::from_le_bytes(*data.as_array().expect("data should be 4 bytes"));
                 match modulo_offset {
                     0x0 => self.table_entries[index].msg_addr_lo = value,
                     0x4 => self.table_entries[index].msg_addr_hi = value,
@@ -363,7 +363,7 @@ impl MsixConfig {
                 debug!("MSI_W TABLE offset 0x{offset:x} data 0x{value:x}");
             }
             8 => {
-                let value = LittleEndian::read_u64(data);
+                let value = u64::from_le_bytes(*data.as_array().expect("data should be 8 bytes"));
                 match modulo_offset {
                     0x0 => {
                         self.table_entries[index].msg_addr_lo = (value & 0xffff_ffffu64) as u32;
@@ -460,7 +460,7 @@ impl MsixConfig {
                 };
 
                 debug!("MSI_R PBA offset 0x{offset:x} data 0x{value:x}");
-                LittleEndian::write_u32(data, value);
+                data.copy_from_slice(&value.to_le_bytes());
             }
             8 => {
                 let value: u64 = match modulo_offset {
@@ -472,7 +472,7 @@ impl MsixConfig {
                 };
 
                 debug!("MSI_R PBA offset 0x{offset:x} data 0x{value:x}");
-                LittleEndian::write_u64(data, value);
+                data.copy_from_slice(&value.to_le_bytes());
             }
             _ => {
                 debug!("invalid data length");
@@ -536,7 +536,7 @@ impl Snapshottable for MsixConfig {
 }
 
 #[repr(C, packed)]
-#[derive(Clone, Copy, Default, Serialize, Deserialize)]
+#[derive(Clone, Copy, Default, Serialize, Deserialize, FromBytes, Immutable, IntoBytes)]
 pub struct MsixCap {
     // Message Control Register
     //   10-0:  MSI-X Table size
@@ -554,12 +554,9 @@ pub struct MsixCap {
     pub pba: u32,
 }
 
-// SAFETY: All members are simple numbers and any value is valid.
-unsafe impl ByteValued for MsixCap {}
-
 impl PciCapability for MsixCap {
     fn bytes(&self) -> &[u8] {
-        self.as_slice()
+        self.as_bytes()
     }
 
     fn id(&self) -> PciCapabilityId {
@@ -654,7 +651,7 @@ mod tests {
             unreachable!()
         }
 
-        fn notifier(&self, _index: InterruptIndex) -> Option<EventFd> {
+        fn notifier(&self, _index: InterruptIndex) -> io::Result<Option<EventFd>> {
             unreachable!()
         }
 

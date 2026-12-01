@@ -65,7 +65,10 @@ dmsetup mknodes
 export RUST_BACKTRACE=1
 export RUSTFLAGS="$RUSTFLAGS"
 
-cargo build --all --release --target "$BUILD_TARGET"
+export CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS=true
+export CARGO_PROFILE_RELEASE_OVERFLOW_CHECKS=true
+# shellcheck disable=SC2119 # no features to pass
+build_for_tests
 
 time cargo nextest run -p cloud-hypervisor --profile windows --no-tests=pass "windows::$test_filter" --target "$BUILD_TARGET" -- ${test_binary_args[*]}
 RES=$?

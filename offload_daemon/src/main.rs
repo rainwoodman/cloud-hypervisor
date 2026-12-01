@@ -120,7 +120,11 @@ fn memory_slot_filename(slot: u32) -> String {
 }
 
 #[derive(Parser, Debug)]
-#[command(name = "offload_daemon")]
+#[command(
+    version,
+    about = "Offload VM snapshots between Cloud Hypervisor and a local directory",
+    arg_required_else_help = true
+)]
 struct Cli {
     #[command(subcommand)]
     mode: Mode,
@@ -128,30 +132,30 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Mode {
-    /// Receive a snapshot from CH and persist it to disk.
-    Snapshot {
-        /// Path to a UNIX socket to bind and listen on.
-        #[arg(long)]
-        socket: PathBuf,
-        /// Directory to write snapshot artifacts into.
-        #[arg(long)]
-        output_dir: PathBuf,
-    },
     /// Read a snapshot from disk and stream it to a listening CH instance.
     Restore {
-        /// Path of the UNIX socket that CH is listening on.
-        #[arg(long)]
-        socket: PathBuf,
         /// Directory to read snapshot artifacts from.
         #[arg(long)]
         input_dir: PathBuf,
+        /// On demand paging.
+        #[arg(long)]
+        ondemand: bool,
         /// If set, the restored VM is resumed (Complete) instead of left
         /// paused (CompletePaused).
         #[arg(long)]
         resume: bool,
-        /// On demand paging.
+        /// Path of the UNIX socket that CH is listening on.
         #[arg(long)]
-        ondemand: bool,
+        socket: PathBuf,
+    },
+    /// Receive a snapshot from CH and persist it to disk.
+    Snapshot {
+        /// Directory to write snapshot artifacts into.
+        #[arg(long)]
+        output_dir: PathBuf,
+        /// Path to a UNIX socket to bind and listen on.
+        #[arg(long)]
+        socket: PathBuf,
     },
 }
 
@@ -173,11 +177,7 @@ fn main() -> Result<()> {
 /// Take an exclusive lock on `<socket>.lock` so two daemons can't bind the same
 /// socket, and so removing a stale socket file is safe.
 fn acquire_socket_lock(socket_path: &Path) -> Result<File> {
-    let lock_path: PathBuf = {
-        let mut p = socket_path.as_os_str().to_os_string();
-        p.push(".lock");
-        p.into()
-    };
+    let lock_path = socket_path.with_added_extension("lock");
     let lock = OpenOptions::new()
         .create(true)
         .truncate(false)
@@ -351,31 +351,31 @@ fn slot_sizes(config: &VmMigrationConfig) -> Result<Vec<(u32, u64, u64)>> {
 }
 
 fn slot_info(config: &VmMigrationConfig) -> Result<Vec<(u32, u64, u64, u64)>> {
-    parse_guest_ram_mappings(&serde_json::to_value(config.memory_manager_data())?)
+    parse_guest_ram_region_states(&serde_json::to_value(config.memory_manager_data())?)
 }
 
-/// Parse the `guest_ram_mappings` array out of the serialized
+/// Parse the `guest_ram_region_states` array out of the serialized
 /// `MemoryManagerSnapshotData`.
-fn parse_guest_ram_mappings(value: &serde_json::Value) -> Result<Vec<(u32, u64, u64, u64)>> {
-    let mappings = value
-        .get("guest_ram_mappings")
+fn parse_guest_ram_region_states(value: &serde_json::Value) -> Result<Vec<(u32, u64, u64, u64)>> {
+    let guest_ram_region_states = value
+        .get("guest_ram_region_states")
         .and_then(|v| v.as_array())
-        .ok_or(Error::MissingField("guest_ram_mappings"))?;
+        .ok_or(Error::MissingField("guest_ram_region_states"))?;
     let mut out = Vec::new();
-    for m in mappings {
-        let slot = m
+    for state in guest_ram_region_states {
+        let slot = state
             .get("slot")
             .and_then(|v| v.as_u64())
             .ok_or(Error::MissingField("slot"))? as u32;
-        let gpa = m
+        let gpa = state
             .get("gpa")
             .and_then(|v| v.as_u64())
             .ok_or(Error::MissingField("gpa"))?;
-        let size = m
+        let size = state
             .get("size")
             .and_then(|v| v.as_u64())
             .ok_or(Error::MissingField("size"))?;
-        let file_offset = m
+        let file_offset = state
             .get("file_offset")
             .and_then(|v| v.as_u64())
             .ok_or(Error::MissingField("file_offset"))?;
@@ -620,9 +620,46 @@ fn create_memfd_with_contents(
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
+
+    use clap::CommandFactory;
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn test_cli_options_sorted() {
+        let command = Cli::command();
+        for subcommand in command.get_subcommands() {
+            let names: Vec<_> = subcommand
+                .get_arguments()
+                .map(|arg| arg.get_long().expect("CLI options should have long names"))
+                .collect();
+            assert!(
+                names.is_sorted(),
+                "CLI options for {} are not alphabetically sorted",
+                subcommand.get_name()
+            );
+        }
+    }
+
+    #[test]
+    fn test_cli_commands_sorted() {
+        let command = Cli::command();
+        let names: Vec<_> = command
+            .get_subcommands()
+            .map(|cmd| cmd.get_name())
+            .collect();
+        assert!(
+            names.is_sorted(),
+            "CLI commands are not alphabetically sorted"
+        );
+    }
+
+    #[test]
+    fn clap_cli_definition_is_valid() {
+        Cli::command().debug_assert();
+    }
 
     #[test]
     fn test_memory_slot_filename() {
@@ -631,34 +668,35 @@ mod tests {
     }
 
     #[test]
-    fn test_parse_guest_ram_mappings() {
+    fn test_parse_guest_ram_region_states() {
         let value = json!({
-            "guest_ram_mappings": [
+            "guest_ram_region_states": [
                 { "slot": 0, "gpa": 0u64, "size": 4096u64, "file_offset": 0u64, "virtio_mem": true },
                 { "slot": 1, "gpa": 0x4000u64, "size": 8192u64, "file_offset": 4096u64 },
             ]
         });
         assert_eq!(
-            parse_guest_ram_mappings(&value).unwrap(),
+            parse_guest_ram_region_states(&value).unwrap(),
             vec![(0, 0, 4096, 0), (1, 0x4000, 8192, 4096)]
         );
     }
 
     #[test]
-    fn test_parse_guest_ram_mappings_missing_array() {
+    fn test_parse_guest_ram_region_states_missing_array() {
         let value = json!({});
-        assert!(matches!(
-            parse_guest_ram_mappings(&value),
-            Err(Error::MissingField("guest_ram_mappings"))
-        ));
+        assert_matches!(
+            parse_guest_ram_region_states(&value),
+            Err(Error::MissingField("guest_ram_region_states"))
+        );
     }
 
     #[test]
-    fn test_parse_guest_ram_mappings_missing_field() {
-        let value = json!({ "guest_ram_mappings": [{ "slot": 0, "gpa": 0u64, "size": 4096u64 }] });
-        assert!(matches!(
-            parse_guest_ram_mappings(&value),
+    fn test_parse_guest_ram_region_states_missing_field() {
+        let value =
+            json!({ "guest_ram_region_states": [{ "slot": 0, "gpa": 0u64, "size": 4096u64 }] });
+        assert_matches!(
+            parse_guest_ram_region_states(&value),
             Err(Error::MissingField("file_offset"))
-        ));
+        );
     }
 }

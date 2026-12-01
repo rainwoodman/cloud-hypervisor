@@ -5,44 +5,43 @@
 
 #[cfg(all(target_arch = "x86_64", feature = "guest_debug"))]
 use std::collections::BTreeMap;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Seek, SeekFrom};
 use std::mem::{MaybeUninit, zeroed};
 use std::num::NonZeroUsize;
-use std::ops::{BitAnd, Not, Sub};
+use std::ops::{BitAnd, Deref, Not, Range, Sub};
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::io::{AsRawFd, FromRawFd, RawFd};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::{Arc, Barrier, Mutex};
 use std::{cmp, ffi, panic, process, result, thread, time};
 
 use acpi_tables::{Aml, aml};
-use anyhow::{Context, anyhow};
+use anyhow::Context;
 use arch::{RegionType, layout};
 #[cfg(target_arch = "x86_64")]
 use devices::ioapic;
-#[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
-use hypervisor::HypervisorVmError;
 use log::{debug, error, info, trace, warn};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tracer::trace_scoped;
 use virtio_devices::BlocksState;
 use virtio_devices::mem::Error as VirtioMemError;
+use virtio_devices::vhost_user::{PostcopyHandler, PostcopyRegion};
 #[cfg(target_arch = "x86_64")]
 use vm_allocator::GsiApic;
 use vm_allocator::page_size::get_page_size;
-use vm_allocator::{AddressAllocator, MemorySlotAllocator, SystemAllocator};
+use vm_allocator::{AddressAllocator, GuestRegionError, MemorySlotAllocator, SystemAllocator};
 use vm_device::BusDevice;
 use vm_memory::bitmap::AtomicBitmap;
-use vm_memory::guest_memory::{Error as MmapError, FileOffset};
+use vm_memory::guest_memory::FileOffset;
 use vm_memory::mmap::MmapRegionError;
 use vm_memory::{
-    Address, Bytes, GuestAddress, GuestAddressSpace, GuestMemoryAtomic, GuestMemoryBackend,
-    GuestMemoryError, GuestMemoryRegion, GuestUsize, MmapRegion,
+    Address, Bytes, GuestAddress, GuestAddressSpace, GuestMemoryBackend, GuestMemoryError,
+    GuestMemoryRegion, GuestRegionCollection, GuestUsize, MmapRegion,
 };
 use vm_migration::protocol::{MemoryRange, MemoryRangeTable};
 use vm_migration::{
@@ -61,24 +60,189 @@ use crate::migration::url_to_path;
 use crate::pagemap::PageMap;
 use crate::sparse::{clone_file_range, next_data_extent, write_region_sparse};
 use crate::uffd::{
-    self, FileUffdMemorySource, SocketUffdMemorySource, Uffd, UffdMemorySource, UffdRange,
+    self, FileUffdMemorySource, SocketUffdMemorySource, Uffd, UffdHole, UffdMemorySource, UffdRange,
 };
 use crate::vm_config::{HotplugMethod, MemoryConfig, MemoryZoneConfig};
-use crate::{GuestMemoryMmap, GuestRegionMmap, MEMORY_MANAGER_SNAPSHOT_ID, prefault, userfaultfd};
+use crate::{GuestMemory, GuestRegion, MEMORY_MANAGER_SNAPSHOT_ID, prefault, userfaultfd};
 
-struct UffdHandler {
-    stop_event: EventFd,
+struct UffdWorker {
     result_rx: Receiver<Result<(), io::Error>>,
     handle: thread::JoinHandle<()>,
     fault_socket_fd: Option<OwnedFd>,
-    prefault_complete: Arc<AtomicBool>,
+}
+
+struct UffdHandler {
+    workers: Box<[UffdWorker]>,
+    uffd_registry: Arc<UffdRegistry>,
+}
+
+struct UffdPages {
+    // Per-range bitmap tracking which pages have been populated by the
+    // on-demand fault handler. Lets the prefault cursor skip them without
+    // doing a wasted file read + UFFDIO_COPY.
+    served: Box<[AtomicBitmap]>,
+    loading: Mutex<BTreeSet<(usize /* range index */, u64 /* page index */)>>,
+}
+
+impl UffdPages {
+    fn new(ranges: &[UffdRange]) -> Self {
+        let served = ranges
+            .iter()
+            .map(|r| {
+                AtomicBitmap::new(
+                    r.length as usize,
+                    NonZeroUsize::new(r.page_size as usize).unwrap(),
+                )
+            })
+            .collect();
+        UffdPages {
+            served,
+            loading: Mutex::new(BTreeSet::new()),
+        }
+    }
+}
+
+/// Userfaultfds sent to a UFFD handler.
+pub(crate) struct UffdRegistry {
+    uffds: Mutex<Vec<(String /* device identifier */, Arc<Uffd>)>>,
+    added_uffd_evt: EventFd,
+    stopped: EventFd,
+    ranges: Box<[UffdRange]>,
+}
+
+impl UffdRegistry {
+    fn is_stopped(&self) -> bool {
+        let mut pollfd = libc::pollfd {
+            fd: self.stopped.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: `pollfd` is valid for the one descriptor polled.
+        unsafe { libc::poll(&mut pollfd, 1, 0) == 1 }
+    }
+
+    fn stop(&self) -> Result<(), io::Error> {
+        let uffds = self.uffds.lock().unwrap();
+        self.stopped.write(1)?;
+        // uffd handlers are shutting down, so any new faults should be handled
+        // by the kernel.
+        for (_, uffd) in uffds.iter() {
+            for range in uffd.ranges() {
+                match uffd::unregister(uffd.fd(), range.host_addr, range.length) {
+                    // The process is gone, (eg. a vhost-user backend that died)
+                    Err(e) if e.raw_os_error() == Some(libc::ENOMEM) => {}
+                    result => result?,
+                }
+            }
+            for hole in uffd.holes() {
+                match uffd::unregister(uffd.fd(), hole.host_addr, hole.length) {
+                    Err(e) if e.raw_os_error() == Some(libc::ENOMEM) => {}
+                    result => result?,
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+impl PostcopyHandler for UffdRegistry {
+    // vhost-user backends get their memory regions through SET_MEM_TABLE and/or
+    // ADD_MEM_REG requests. These requests send to the backends memory regions,
+    // not the memory ranges. These two differs: we can have multiple memory
+    // ranges in a single memory region. In practice, this doesn't really happen
+    // and one region = one range (with the exception of virio-mem). However,
+    // there is nothing that enforces this and we need this assumption to hold,
+    // as we keep track of the served pages per uffd ranges. So, we take a
+    // defensive approach and design against this by creating a copy of the
+    // memory ranges for each backends (with an updated host_addr that reflects
+    // the backend VMA).
+    //
+    // Ideally, we would unregister any memory that's not within a range, as to
+    // have the kernel handle these pages. These pages should be 0s (eg. the
+    // guest plugged a virtio-mem block). However, we can't unregister them
+    // directly, as we have no guarantees that the vhost-user backends actually
+    // have registered the region with userfaultfd. So, instead, keep track of
+    // the holes, and when a fault happen on them, we can then unregister them.
+    fn register_uffd_regions(
+        &self,
+        id: &str,
+        fd: OwnedFd,
+        regions: &[PostcopyRegion],
+    ) -> Result<(), io::Error> {
+        let mut uffds = self.uffds.lock().unwrap();
+        if self.is_stopped() {
+            return Ok(());
+        }
+
+        let mut ranges = Vec::new();
+        for range in self.ranges.iter() {
+            let Some(region) = regions.iter().find(|region| {
+                range.host_addr >= region.host_addr
+                    && range.host_addr + range.length <= region.host_addr + region.memory_size
+            }) else {
+                return Err(io::Error::other(format!(
+                    "no region maps host range {:#x}-{:#x}",
+                    range.host_addr,
+                    range.host_addr + range.length
+                )));
+            };
+            ranges.push(UffdRange {
+                // Faults on `fd` are at the addresses where its process maps
+                // guest memory, so translate the handler ranges to those
+                host_addr: region.backend_addr + (range.host_addr - region.host_addr),
+                ..range.clone()
+            });
+        }
+
+        let mut holes = Vec::new();
+        for region in regions {
+            let end = region.backend_addr + region.memory_size;
+            let mut start = region.backend_addr;
+            for range in &ranges {
+                let in_region = range.host_addr >= region.backend_addr && range.host_addr < end;
+                if !in_region {
+                    continue;
+                }
+                if range.host_addr > start {
+                    holes.push(UffdHole {
+                        host_addr: start,
+                        length: range.host_addr - start,
+                    });
+                }
+                start = range.host_addr + range.length;
+            }
+            if start < end {
+                holes.push(UffdHole {
+                    host_addr: start,
+                    length: end - start,
+                });
+            }
+        }
+
+        let uffd = Arc::new(Uffd::new(fd, ranges.into(), holes.into())?);
+        if let Some(idx) = uffds.iter().position(|(uffd_id, _)| uffd_id == id) {
+            // Its process remapped guest memory, as on a device reset
+            uffds[idx].1 = uffd;
+        } else {
+            uffds.push((id.to_string(), uffd));
+        }
+        self.added_uffd_evt.write(1)
+    }
+
+    fn postcopy_done_event(&self) -> &EventFd {
+        &self.stopped
+    }
 }
 
 pub const MEMORY_MANAGER_ACPI_SIZE: usize = 0x18;
 
 const DEFAULT_MEMORY_ZONE: &str = "mem0";
 
-const SNAPSHOT_FILENAME: &str = "memory-ranges";
+/// No vhost-user device can have it: users can't pick ids starting with "__".
+const VMM_UFFD_ID: &str = "__vmm";
+
+/// Filename used to store guest RAM in snapshot directories.
+pub const SNAPSHOT_FILENAME: &str = "memory-ranges";
 
 #[cfg(target_arch = "x86_64")]
 const X86_64_IRQ_BASE: u32 = 5;
@@ -106,7 +270,7 @@ struct HotPlugState {
 }
 
 pub struct VirtioMemZone {
-    region: Arc<GuestRegionMmap>,
+    region: Arc<GuestRegion>,
     virtio_device: Option<Arc<Mutex<virtio_devices::Mem>>>,
     hotplugged_size: u64,
     hugepages: bool,
@@ -114,7 +278,7 @@ pub struct VirtioMemZone {
 }
 
 impl VirtioMemZone {
-    pub fn region(&self) -> &Arc<GuestRegionMmap> {
+    pub fn region(&self) -> &Arc<GuestRegion> {
         &self.region
     }
     pub fn set_virtio_device(&mut self, virtio_device: Arc<Mutex<virtio_devices::Mem>>) {
@@ -138,7 +302,7 @@ impl VirtioMemZone {
 }
 
 pub struct MemoryZone {
-    regions: Vec<Arc<GuestRegionMmap>>,
+    regions: Vec<Arc<GuestRegion>>,
     virtio_mem_zone: Option<VirtioMemZone>,
     shared: bool,
     hugepages: bool,
@@ -158,7 +322,7 @@ impl MemoryZone {
         }
     }
 
-    pub fn regions(&self) -> &Vec<Arc<GuestRegionMmap>> {
+    pub fn regions(&self) -> &Vec<Arc<GuestRegion>> {
         &self.regions
     }
     pub fn virtio_mem_zone(&self) -> &Option<VirtioMemZone> {
@@ -186,14 +350,34 @@ impl MemoryZone {
 
 pub type MemoryZones = HashMap<String, MemoryZone>;
 
+struct GuestRamRegion {
+    region: Arc<GuestRegion>,
+    zone_id: String,
+    virtio_mem: bool,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
-struct GuestRamMapping {
+struct GuestRamRegionState {
     slot: u32,
     gpa: u64,
     size: u64,
     zone_id: String,
     virtio_mem: bool,
     file_offset: u64,
+}
+
+impl From<&GuestRamRegion> for GuestRamRegionState {
+    fn from(guest_ram_region: &GuestRamRegion) -> Self {
+        let region = &guest_ram_region.region;
+        Self {
+            slot: region.slot().unwrap(),
+            gpa: region.start_addr().raw_value(),
+            size: region.len(),
+            file_offset: region.file_offset().map_or(0, |f| f.start()),
+            zone_id: guest_ram_region.zone_id.clone(),
+            virtio_mem: guest_ram_region.virtio_mem,
+        }
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -245,10 +429,10 @@ struct CowSource {
 }
 
 pub struct MemoryManager {
-    boot_guest_memory: GuestMemoryMmap,
-    guest_memory: GuestMemoryAtomic<GuestMemoryMmap>,
+    boot_regions: Vec<Arc<GuestRegion>>,
+    guest_memory: GuestMemory,
     next_memory_slot: Arc<AtomicU32>,
-    memory_slot_free_list: Arc<Mutex<Vec<u32>>>,
+    memory_slot_allocator: Arc<MemorySlotAllocator>,
     start_of_device_area: GuestAddress,
     end_of_device_area: GuestAddress,
     end_of_ram_area: GuestAddress,
@@ -277,15 +461,12 @@ pub struct MemoryManager {
     ram_allocator: AddressAllocator,
     dynamic: bool,
 
-    // Keep track of calls to create_userspace_mapping() for guest RAM.
-    // This is useful for getting the dirty pages as we need to know the
-    // slots that the mapping is created in.
-    guest_ram_mappings: Vec<GuestRamMapping>,
+    guest_ram_regions: Vec<GuestRamRegion>,
     uffd_handler: Option<UffdHandler>,
 
     pub acpi_address: Option<GuestAddress>,
     #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
-    uefi_flash: Option<GuestMemoryAtomic<GuestMemoryMmap>>,
+    uefi_flash: Option<GuestRegion>,
 }
 
 #[derive(Error, Debug)]
@@ -302,10 +483,6 @@ pub enum Error {
     #[error("Failed to seal shared file")]
     SharedFileSeal(#[source] io::Error),
 
-    /// Mmap backed guest memory error
-    #[error("Mmap backed guest memory error")]
-    GuestMemory(#[source] MmapError),
-
     /// Guest region collection error
     #[error("Guest region collection error")]
     GuestRegionCollection(#[source] vm_memory::GuestRegionCollectionError),
@@ -317,6 +494,9 @@ pub enum Error {
     /// Error from region creation
     #[error("Error from region creation")]
     GuestMemoryRegion(#[source] MmapRegionError),
+
+    #[error("Cannot hotplug RAM during on-demand restore")]
+    HotplugDuringRestore,
 
     /// No ACPI slot available
     #[error("No ACPI slot available")]
@@ -330,13 +510,9 @@ pub enum Error {
     #[error("The requested hotplug memory addition is not a valid size")]
     InvalidSize,
 
-    /// Failed to create the user memory region.
-    #[error("Failed to create the user memory region")]
-    CreateUserMemoryRegion(#[source] hypervisor::HypervisorVmError),
-
-    /// Failed to remove the user memory region.
-    #[error("Failed to remove the user memory region")]
-    RemoveUserMemoryRegion(#[source] hypervisor::HypervisorVmError),
+    /// Failed to register a guest region.
+    #[error("Failed to register a guest region")]
+    RegisterGuestRegion(#[source] GuestRegionError),
 
     /// Failed to EventFd.
     #[error("Failed to EventFd")]
@@ -451,7 +627,7 @@ pub enum Error {
     #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
     /// Failed to create UEFI flash
     #[error("Failed to create UEFI flash")]
-    CreateUefiFlash(#[source] HypervisorVmError),
+    CreateUefiFlash(#[source] GuestRegionError),
 
     /// Using a directory as a backing file for memory is not supported
     #[error("Using a directory as a backing file for memory is not supported")]
@@ -521,8 +697,7 @@ fn statfs_get_bsize(path: &str) -> Result<u64, Error> {
 }
 
 fn memory_zone_get_align_size(zone: &MemoryZoneConfig) -> Result<u64, Error> {
-    // SAFETY: FFI call. Trivially safe.
-    let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) as u64 };
+    let page_size = get_page_size();
 
     // There is no backend file and the `hugepages` is disabled, just use system page size.
     if zone.file.is_none() && !zone.hugepages {
@@ -597,8 +772,6 @@ impl BusDevice for MemoryManager {
                     data.copy_from_slice(&state.length.to_le_bytes()[4..]);
                 }
                 STATUS_OFFSET => {
-                    // The Linux kernel, quite reasonably, doesn't zero the memory it gives us.
-                    data.fill(0);
                     if state.active {
                         data[0] |= 1 << ENABLE_FLAG;
                     }
@@ -684,7 +857,10 @@ impl MemoryManager {
         ram_regions: &[(GuestAddress, usize)],
         zones: &[MemoryZoneConfig],
         thp: bool,
-    ) -> Result<(Vec<Arc<GuestRegionMmap>>, MemoryZones), Error> {
+        vm: &Arc<dyn hypervisor::Vm>,
+        slot_allocator: &Arc<MemorySlotAllocator>,
+        log_dirty: bool,
+    ) -> Result<(Vec<Arc<GuestRegion>>, MemoryZones), Error> {
         let mut zone_iter = zones.iter();
         let mut mem_regions = Vec::new();
         let mut zone = zone_iter.next().ok_or(Error::MissingMemoryZones)?;
@@ -756,6 +932,11 @@ impl MemoryManager {
                     zone.host_numa_node,
                     None,
                     thp,
+                    Arc::clone(vm),
+                    Arc::clone(slot_allocator),
+                    zone.mergeable,
+                    log_dirty,
+                    hypervisor::MemoryVisibility::Private,
                 )?;
 
                 // Add region to the list of regions associated with the
@@ -856,13 +1037,31 @@ impl MemoryManager {
         Ok(prefault_regions)
     }
 
+    fn boot_regions(zones: &MemoryZones) -> Result<Vec<Arc<GuestRegion>>, Error> {
+        let mut regions: Vec<_> = zones
+            .values()
+            .flat_map(|zone| &zone.regions)
+            .cloned()
+            .collect();
+        if regions.is_empty() {
+            return Err(Error::GuestRegionCollection(
+                vm_memory::GuestRegionCollectionError::NoMemoryRegion,
+            ));
+        }
+        regions.sort_unstable_by_key(|region| region.start_addr());
+        Ok(regions)
+    }
+
     // Restore both GuestMemoryBackend regions along with MemoryZone zones.
     fn restore_memory_regions_and_zones(
-        guest_ram_mappings: &[GuestRamMapping],
+        guest_ram_region_states: &[GuestRamRegionState],
         zones_config: &[MemoryZoneConfig],
         mut existing_memory_files: HashMap<u32, File>,
         thp: bool,
-    ) -> Result<(Vec<Arc<GuestRegionMmap>>, MemoryZones), Error> {
+        vm: &Arc<dyn hypervisor::Vm>,
+        slot_allocator: &Arc<MemorySlotAllocator>,
+        log_dirty: bool,
+    ) -> Result<(Vec<Arc<GuestRegion>>, MemoryZones), Error> {
         let mut memory_regions = Vec::new();
         let mut memory_zones = HashMap::new();
 
@@ -879,29 +1078,34 @@ impl MemoryManager {
             );
         }
 
-        for guest_ram_mapping in guest_ram_mappings {
+        for state in guest_ram_region_states {
             for zone_config in zones_config {
-                if guest_ram_mapping.zone_id == zone_config.id {
+                if state.zone_id == zone_config.id {
                     let region = MemoryManager::create_ram_region(
-                        if guest_ram_mapping.virtio_mem {
+                        if state.virtio_mem {
                             &None
                         } else {
                             &zone_config.file
                         },
-                        guest_ram_mapping.file_offset,
-                        GuestAddress(guest_ram_mapping.gpa),
-                        guest_ram_mapping.size as usize,
+                        state.file_offset,
+                        GuestAddress(state.gpa),
+                        state.size as usize,
                         zone_config.reserve.unwrap_or(zone_config.hugepages),
                         zone_config.shared,
                         zone_config.hugepages,
                         zone_config.hugepage_size,
                         zone_config.host_numa_node,
-                        existing_memory_files.remove(&guest_ram_mapping.slot),
+                        existing_memory_files.remove(&state.slot),
                         thp,
+                        Arc::clone(vm),
+                        Arc::clone(slot_allocator),
+                        zone_config.mergeable,
+                        log_dirty,
+                        hypervisor::MemoryVisibility::Private,
                     )?;
                     memory_regions.push(Arc::clone(&region));
-                    if let Some(memory_zone) = memory_zones.get_mut(&guest_ram_mapping.zone_id) {
-                        if guest_ram_mapping.virtio_mem {
+                    if let Some(memory_zone) = memory_zones.get_mut(&state.zone_id) {
+                        if state.virtio_mem {
                             let hotplugged_size = zone_config.hotplugged_size.unwrap_or(0);
                             let region_size = region.len();
                             memory_zone.virtio_mem_zone = Some(VirtioMemZone {
@@ -1020,7 +1224,7 @@ impl MemoryManager {
         saved_regions: &MemoryRangeTable,
     ) -> Result<(), Error> {
         let guest_memory = self.guest_memory.memory();
-        if !is_restore_cow_compatible(&guest_memory, saved_regions) {
+        if !is_restore_cow_compatible(&*guest_memory, saved_regions) {
             info!("Restore (mode=copyonwrite): guest RAM unsuitable, falling back to copy");
             return self.fill_saved_regions(file_path, saved_regions);
         }
@@ -1037,7 +1241,7 @@ impl MemoryManager {
                 "snapshot memory file is shorter than the saved ranges",
             )));
         }
-        do_mmap_cow_saved_regions(&guest_memory, &memory_file, saved_regions, self.thp)?;
+        do_mmap_cow_saved_regions(&*guest_memory, &memory_file, saved_regions, self.thp)?;
         // Landlock applies after the restore, so the pagemap is opened here.
         self.cow_source = match PageMap::open() {
             Ok(pagemap) => Some(CowSource {
@@ -1074,6 +1278,7 @@ impl MemoryManager {
         &mut self,
         file_path: &Path,
         saved_regions: &MemoryRangeTable,
+        background_fetch_pages: bool,
         exit_evt: &EventFd,
     ) -> Result<(), Error> {
         let mut file_offset: u64 = 0;
@@ -1095,22 +1300,10 @@ impl MemoryManager {
         else {
             return Ok(());
         };
-        // Per-range bitmap tracking which pages have been populated by the
-        // on-demand fault handler. Lets the prefault cursor skip them without
-        // doing a wasted file read + UFFDIO_COPY.
-        let served_bitmap: Vec<AtomicBitmap> = uffd
-            .ranges()
-            .iter()
-            .map(|r| {
-                AtomicBitmap::new(
-                    r.length as usize,
-                    NonZeroUsize::new(r.page_size as usize).unwrap(),
-                )
-            })
-            .collect();
+        let pages = UffdPages::new(uffd.ranges());
 
         // For sparse files, we mark holes as served pages so we don't prefault them.
-        for (range, served) in uffd.ranges().iter().zip(&served_bitmap) {
+        for (range, served) in uffd.ranges().iter().zip(&pages.served) {
             let end = range.source_offset + range.length;
             let mut file_cursor = range.source_offset;
             while let Ok(next) = next_data_extent(snapshot_file.as_fd(), file_cursor, end) {
@@ -1128,7 +1321,13 @@ impl MemoryManager {
             }
         }
 
-        self.spawn_uffd_handler(uffd, None, served_bitmap, source, exit_evt, true)?;
+        self.spawn_uffd_handlers(
+            uffd,
+            vec![(source, None)],
+            pages,
+            exit_evt,
+            background_fetch_pages,
+        )?;
         info!("UFFD restore: demand-paged restore enabled");
         Ok(())
     }
@@ -1159,22 +1358,12 @@ impl MemoryManager {
             return Ok(());
         };
 
-        let served_bitmap: Vec<AtomicBitmap> = uffd
-            .ranges()
-            .iter()
-            .map(|r| {
-                AtomicBitmap::new(
-                    r.length as usize,
-                    NonZeroUsize::new(r.page_size as usize).unwrap(),
-                )
-            })
-            .collect();
+        let pages = UffdPages::new(uffd.ranges());
         info!("UFFD: postcopy background prefault {background_fetch_pages}");
-        self.spawn_uffd_handler(
+        self.spawn_uffd_handlers(
             uffd,
-            Some(socket_fd),
-            served_bitmap,
-            source,
+            vec![(source, Some(socket_fd))],
+            pages,
             exit_evt,
             background_fetch_pages,
         )
@@ -1197,19 +1386,17 @@ impl MemoryManager {
         let guest_memory = self.guest_memory.memory();
         let required_uffd_features = self.required_uffd_features(uffd_requires_minor_mode);
 
-        // SAFETY: FFI call. Trivially safe.
-        let base_page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as u64;
+        let base_page_size = get_page_size();
 
         info!(
             "UFFD: registering {} region(s) for demand paging",
             saved_regions.ranges().len()
         );
 
-        if saved_regions
-            .ranges()
-            .iter()
-            .any(|range| range.gpa % base_page_size != 0 || range.length % base_page_size != 0)
-        {
+        if saved_regions.ranges().iter().any(|range| {
+            !range.gpa.is_multiple_of(base_page_size)
+                || !range.length.is_multiple_of(base_page_size)
+        }) {
             return Err(UffdError::UnalignedRanges.into());
         }
 
@@ -1268,62 +1455,105 @@ impl MemoryManager {
         }
 
         Ok(Some(
-            Uffd::new(uffd_fd, handler_ranges.into()).map_err(UffdError::Create)?,
+            Uffd::new(uffd_fd, handler_ranges.into(), Box::new([])).map_err(UffdError::Create)?,
         ))
     }
 
-    /// Spawn the UFFD handler thread that resolves faults through `source`.
-    fn spawn_uffd_handler(
+    /// Spawn one UFFD handler thread per source, the first one prefaulting
+    /// if `background_fetch_pages`.
+    fn spawn_uffd_handlers(
         &mut self,
         uffd: Uffd,
-        fault_socket_fd: Option<OwnedFd>,
-        served_bitmap: Vec<AtomicBitmap>,
-        source: Box<dyn UffdMemorySource>,
+        sources: Vec<(Box<dyn UffdMemorySource>, Option<OwnedFd>)>,
+        pages: UffdPages,
         exit_evt: &EventFd,
         background_fetch_pages: bool,
     ) -> Result<(), Error> {
         info!(
-            "UFFD: spawning handler for {} region(s)",
+            "UFFD: spawning {} handlers for {} region(s)",
+            sources.len(),
             uffd.ranges().len()
         );
 
-        let stop_event = EventFd::new(libc::EFD_NONBLOCK).map_err(Error::EventFdFail)?;
-        let thread_stop_event = stop_event.try_clone().map_err(Error::EventFdFail)?;
+        let ranges = Box::from(uffd.ranges());
+        let uffd_registry = Arc::new(UffdRegistry {
+            uffds: Mutex::new(vec![(VMM_UFFD_ID.to_string(), Arc::new(uffd))]),
+            added_uffd_evt: EventFd::new(libc::EFD_NONBLOCK).map_err(Error::EventFdFail)?,
+            stopped: EventFd::new(libc::EFD_NONBLOCK).map_err(Error::EventFdFail)?,
+            ranges,
+        });
+        let pages = Arc::new(pages);
+
+        let mut workers = Vec::with_capacity(sources.len());
+        for (index, (source, fault_socket_fd)) in sources.into_iter().enumerate() {
+            match Self::spawn_uffd_worker(
+                index,
+                &uffd_registry,
+                &pages,
+                source,
+                fault_socket_fd,
+                exit_evt,
+                background_fetch_pages && index == 0,
+            ) {
+                Ok(worker) => workers.push(worker),
+                Err(e) => {
+                    Self::stop_uffd_workers(&uffd_registry, workers.into());
+                    return Err(e);
+                }
+            }
+        }
+
+        self.uffd_handler = Some(UffdHandler {
+            workers: workers.into(),
+            uffd_registry,
+        });
+
+        Ok(())
+    }
+
+    /// Spawn UFFD handler `index` and wait until it serves faults.
+    fn spawn_uffd_worker(
+        index: usize,
+        uffd_registry: &Arc<UffdRegistry>,
+        pages: &Arc<UffdPages>,
+        source: Box<dyn UffdMemorySource>,
+        fault_socket_fd: Option<OwnedFd>,
+        exit_evt: &EventFd,
+        background_fetch_pages: bool,
+    ) -> Result<UffdWorker, Error> {
         let thread_exit_evt = exit_evt.try_clone().map_err(Error::EventFdFail)?;
         let panic_exit_evt = exit_evt.try_clone().map_err(Error::EventFdFail)?;
         let (ready_tx, ready_rx) = mpsc::sync_channel(1);
         let (result_tx, result_rx) = mpsc::sync_channel(1);
-        let prefault_complete = Arc::new(AtomicBool::new(false));
-        let thread_prefault_complete = Arc::clone(&prefault_complete);
+        let thread_uffd_registry = Arc::clone(uffd_registry);
+        let thread_pages = Arc::clone(pages);
         let handle = thread::Builder::new()
-            .name("uffd-handler".to_string())
+            .name(format!("uffd-handler-{index}"))
             .spawn(move || {
                 panic::catch_unwind(panic::AssertUnwindSafe(move || {
                     let mut result = Self::uffd_handler_loop(
-                        &[uffd],
-                        &thread_stop_event,
+                        &thread_uffd_registry,
                         &thread_exit_evt,
                         source,
-                        served_bitmap,
+                        &thread_pages,
                         &ready_tx,
-                        &thread_prefault_complete,
                         background_fetch_pages,
                     );
 
-                    if result.is_err() && thread_stop_event.read().is_ok() {
+                    if result.is_err() && thread_uffd_registry.is_stopped() {
                         // Error during shutdown is expected
                         result = Ok(());
                     }
 
                     if let Err(e) = &result {
-                        error!("UFFD handler exited with error: {e}");
+                        error!("UFFD handler {index} exited with error: {e}");
                         thread_exit_evt.write(1).ok();
                     }
 
                     result_tx.send(result).ok();
                 }))
                 .map_err(|_| {
-                    error!("uffd-handler thread panicked");
+                    error!("uffd-handler-{index} thread panicked");
                     panic_exit_evt.write(1).ok();
                 })
                 .ok();
@@ -1332,7 +1562,7 @@ impl MemoryManager {
 
         if ready_rx.recv().is_err() {
             handle.join().ok();
-            return Err(UffdError::HandlerStartup.into());
+            return Err(UffdError::HandlerStartup { index }.into());
         }
 
         if let Ok(Err(e)) = result_rx.try_recv() {
@@ -1340,15 +1570,11 @@ impl MemoryManager {
             return Err(UffdError::HandlerFailed(e).into());
         }
 
-        self.uffd_handler = Some(UffdHandler {
-            stop_event,
+        Ok(UffdWorker {
             result_rx,
             handle,
             fault_socket_fd,
-            prefault_complete,
-        });
-
-        Ok(())
+        })
     }
 
     fn required_uffd_features(&self, uffd_requires_minor_mode: bool) -> u64 {
@@ -1368,30 +1594,40 @@ impl MemoryManager {
         features
     }
 
-    fn stop_uffd_handler(&mut self) {
-        if let Some(uffd_handler) = self.uffd_handler.take() {
-            uffd_handler.stop_event.write(1).ok();
-            if let Some(fd) = &uffd_handler.fault_socket_fd {
+    fn stop_uffd_workers(uffd_registry: &UffdRegistry, workers: Box<[UffdWorker]>) {
+        if let Err(e) = uffd_registry.stop() {
+            error!("UFFD registry stop failed: {e}");
+        }
+        for worker in &workers {
+            if let Some(fd) = &worker.fault_socket_fd {
                 // SAFETY: fd is a valid owned fd for the duration of this call.
                 unsafe { libc::shutdown(fd.as_raw_fd(), libc::SHUT_RDWR) };
             }
-            uffd_handler.handle.join().ok();
+        }
 
-            match uffd_handler.result_rx.try_recv() {
-                Ok(Err(e)) => error!("UFFD handler terminated with error: {e}"),
+        for (index, worker) in workers.into_iter().enumerate() {
+            worker.handle.join().ok();
+
+            match worker.result_rx.try_recv() {
+                Ok(Err(e)) => error!("UFFD handler {index} terminated with error: {e}"),
                 Err(mpsc::TryRecvError::Disconnected) => {
-                    warn!("UFFD handler terminated unexpectedly (possible panic)");
+                    warn!("UFFD handler {index} terminated unexpectedly (possible panic)");
                 }
                 _ => {}
             }
         }
     }
 
+    pub(crate) fn uffd_registry(&self) -> Option<Arc<UffdRegistry>> {
+        let uffd_handler = self.uffd_handler.as_ref()?;
+        Some(Arc::clone(&uffd_handler.uffd_registry))
+    }
+
     /// True while an on-demand (UFFD) restore is still faulting in guest RAM.
     pub fn restoring(&self) -> bool {
         self.uffd_handler
             .as_ref()
-            .is_some_and(|h| !h.prefault_complete.load(Ordering::Acquire))
+            .is_some_and(|h| !h.uffd_registry.is_stopped())
     }
 
     /// Poison a page that can no longer be restored. Exits if that's not
@@ -1416,28 +1652,31 @@ impl MemoryManager {
         }
     }
 
-    /// Serve UFFD faults from every userfaultfd in `uffds` via `source`,
-    /// prefaulting one page per idle iteration through the first one. Once
+    /// Serve UFFD faults via `source` from every userfaultfd in
+    /// `uffd_registry`, re-synced on its `added_uffd_evt`. If
+    /// `background_fetch_pages`, prefault one page per idle iteration through
+    /// the first userfaultfd, which `uffd_registry` must hold already. Once
     /// `source` fails, poison each faulted page instead.
-    #[expect(clippy::needless_pass_by_value, clippy::too_many_arguments)]
+    ///
+    /// A userfaultfd received with the id of an earlier one replaces it. Once
+    /// all pages are present, `uffd_registry.stopped` is written and every
+    /// handler returns.
     fn uffd_handler_loop(
-        uffds: &[Uffd],
-        stop_event: &EventFd,
+        uffd_registry: &UffdRegistry,
         exit_evt: &EventFd,
         mut source: Box<dyn UffdMemorySource>,
-        served_bitmap: Vec<AtomicBitmap>,
+        pages: &UffdPages,
         ready_tx: &SyncSender<()>,
-        prefault_complete: &AtomicBool,
         background_fetch_pages: bool,
     ) -> Result<(), io::Error> {
-        let vmm_uffd = &uffds[0];
+        let mut uffds = uffd_registry.uffds.lock().unwrap().clone();
+        assert!(!uffds.is_empty());
+        let (_, vmm_uffd) = &uffds[0];
         let ranges = vmm_uffd.ranges();
 
         let total_pages: u64 = ranges.iter().map(UffdRange::num_pages).sum();
         let mut pages_served: u64 = 0;
         let mut pages_prefaulted: u64 = 0;
-
-        let pages_loading: Mutex<HashSet<(usize, u64)>> = Mutex::new(HashSet::new());
 
         let zero_buf = uffd::allocate_zero_buffer(
             ranges.iter().map(|r| r.page_size).max().unwrap_or(0) as usize,
@@ -1445,11 +1684,11 @@ impl MemoryManager {
 
         let mut prefault_active = background_fetch_pages && !ranges.is_empty();
         let mut source_failed = false;
-        let mut range_idx = 0;
-        let mut page_idx = 0;
+        let mut prefault_cursor = 0;
         let prefault_start = time::Instant::now();
 
         const EVENT_STOP: u64 = u64::MAX;
+        const EVENT_ADDED_UFFD: u64 = u64::MAX - 1;
 
         let epoll_fd = epoll::create(true).map_err(io::Error::other)?;
         // SAFETY: epoll_fd is valid and owned by this scope.
@@ -1458,12 +1697,24 @@ impl MemoryManager {
         epoll::ctl(
             epoll_fd,
             epoll::ControlOptions::EPOLL_CTL_ADD,
-            stop_event.as_raw_fd(),
+            uffd_registry.stopped.as_raw_fd(),
             epoll::Event::new(epoll::Events::EPOLLIN, EVENT_STOP),
         )
         .map_err(io::Error::other)?;
 
-        for (idx, uffd) in uffds.iter().enumerate() {
+        epoll::ctl(
+            epoll_fd,
+            epoll::ControlOptions::EPOLL_CTL_ADD,
+            uffd_registry.added_uffd_evt.as_raw_fd(),
+            // Should never be read so that every handler see an event
+            epoll::Event::new(
+                epoll::Events::EPOLLIN | epoll::Events::EPOLLET,
+                EVENT_ADDED_UFFD,
+            ),
+        )
+        .map_err(io::Error::other)?;
+
+        for (idx, (_, uffd)) in uffds.iter().enumerate() {
             epoll::ctl(
                 epoll_fd,
                 epoll::ControlOptions::EPOLL_CTL_ADD,
@@ -1475,7 +1726,7 @@ impl MemoryManager {
 
         ready_tx.send(()).ok();
 
-        let mut events = vec![epoll::Event::new(epoll::Events::empty(), 0); uffds.len() + 1];
+        let mut events = vec![epoll::Event::new(epoll::Events::empty(), 0); uffds.len() + 2];
         loop {
             // Block only when prefault is done; otherwise poll non-blocking
             // so we can advance prefault between faults.
@@ -1493,10 +1744,49 @@ impl MemoryManager {
                 .take(num_events)
                 .any(|event| event.data == EVENT_STOP)
             {
-                stop_event.read().ok();
                 info!("UFFD handler: received stop event, exiting");
                 return Ok(());
             }
+
+            if events
+                .iter()
+                .take(num_events)
+                .any(|event| event.data == EVENT_ADDED_UFFD)
+            {
+                let registered = uffd_registry.uffds.lock().unwrap();
+                for (idx, entry) in registered.iter().enumerate() {
+                    if let Some((_, uffd)) = uffds.get(idx) {
+                        if Arc::ptr_eq(uffd, &entry.1) {
+                            continue;
+                        }
+                        epoll::ctl(
+                            epoll_fd,
+                            epoll::ControlOptions::EPOLL_CTL_DEL,
+                            uffd.fd().as_raw_fd(),
+                            epoll::Event::new(epoll::Events::empty(), 0),
+                        )
+                        .map_err(io::Error::other)?;
+                        uffds[idx] = entry.clone();
+                    } else {
+                        uffds.push(entry.clone());
+                    }
+                    epoll::ctl(
+                        epoll_fd,
+                        epoll::ControlOptions::EPOLL_CTL_ADD,
+                        uffds[idx].1.fd().as_raw_fd(),
+                        epoll::Event::new(epoll::Events::EPOLLIN, idx as u64),
+                    )
+                    .map_err(io::Error::other)?;
+                }
+                events.resize(
+                    uffds.len() + 2,
+                    epoll::Event::new(epoll::Events::empty(), 0),
+                );
+                continue;
+            }
+
+            let (_, vmm_uffd) = &uffds[0];
+            let ranges = vmm_uffd.ranges();
 
             let mut ready_uffd = None;
             for event in events.iter().take(num_events) {
@@ -1510,7 +1800,7 @@ impl MemoryManager {
             }
 
             if let Some(idx) = ready_uffd {
-                let fault_uffd = &uffds[idx];
+                let (_, fault_uffd) = &uffds[idx];
                 // SAFETY: UffdMsg is a plain repr(C) struct, safe to zero-init.
                 let mut msg: uffd::UffdMsg = unsafe { zeroed() };
                 // SAFETY: reading a uffd_msg-sized struct from the valid uffd fd.
@@ -1542,11 +1832,18 @@ impl MemoryManager {
                 let fault_addr = msg.pf_address;
                 let minor_fault = msg.pf_flags & userfaultfd::UFFD_PAGEFAULT_FLAG_MINOR != 0;
 
-                let (range_idx, page_idx) = fault_uffd.locate(fault_addr).ok_or_else(|| {
-                    io::Error::other(format!(
-                        "UFFD handler: fault at {fault_addr:#x} does not belong to any registered range",
-                    ))
-                })?;
+                let (range_idx, page_idx) = match fault_uffd.locate(fault_addr) {
+                    Some(located) => located,
+                    None => {
+                        if let Some(hole) = fault_uffd.locate_hole(fault_addr) {
+                            uffd::unregister(fault_uffd.fd(), hole.host_addr, hole.length)?;
+                            continue;
+                        }
+                        return Err(io::Error::other(format!(
+                            "UFFD handler: fault at {fault_addr:#x} does not belong to any registered range",
+                        )));
+                    }
+                };
                 let range = &fault_uffd.ranges()[range_idx];
 
                 if source_failed {
@@ -1558,7 +1855,7 @@ impl MemoryManager {
                 // fault queued on another userfaultfd while the page was
                 // being resolved. Only the latter leaves the page present.
                 if !minor_fault
-                    && served_bitmap[range_idx].is_bit_set(page_idx as usize)
+                    && pages.served[range_idx].is_bit_set(page_idx as usize)
                     && uffd::page_present(ranges[range_idx].page_addr(page_idx))?
                 {
                     uffd::wake(fault_uffd.fd(), range.page_addr(page_idx), range.page_size)?;
@@ -1568,8 +1865,8 @@ impl MemoryManager {
                 let key = (range_idx, page_idx);
 
                 let (served_minor, discarded) = {
-                    let mut loading = pages_loading.lock().unwrap();
-                    let served = served_bitmap[range_idx].is_bit_set(page_idx as usize);
+                    let mut loading = pages.loading.lock().unwrap();
+                    let served = pages.served[range_idx].is_bit_set(page_idx as usize);
 
                     if served && minor_fault {
                         (true, false)
@@ -1638,25 +1935,32 @@ impl MemoryManager {
                 let result = source.resolve(fault_uffd.fd(), range, page_idx);
 
                 {
-                    let mut loading = pages_loading.lock().unwrap();
+                    let mut loading = pages.loading.lock().unwrap();
 
                     if result.is_ok() {
-                        served_bitmap[range_idx].set_bit(page_idx as usize);
+                        pages.served[range_idx].set_bit(page_idx as usize);
                     }
 
                     loading.remove(&key);
                 }
 
-                if let Err(e) = result {
-                    error!(
-                        "UFFD handler: source error at {:#x}, poisoning unrestored guest memory: {e}",
-                        range.page_addr(page_idx)
-                    );
-                    exit_evt.write(1).ok();
-                    prefault_active = false;
-                    source_failed = true;
-                    Self::uffd_poison_page(fault_uffd.fd(), range, page_idx)?;
-                    continue;
+                match result {
+                    Err(_) if uffd_registry.is_stopped() => {
+                        warn!("UFFD handler: stop received after source error, exiting");
+                        return Ok(());
+                    }
+                    Err(e) => {
+                        error!(
+                            "UFFD handler: source error at {:#x}, poisoning unrestored guest memory: {e}",
+                            range.page_addr(page_idx)
+                        );
+                        exit_evt.write(1).ok();
+                        prefault_active = false;
+                        source_failed = true;
+                        Self::uffd_poison_page(fault_uffd.fd(), range, page_idx)?;
+                        continue;
+                    }
+                    _ => {}
                 }
                 pages_served += 1;
 
@@ -1688,21 +1992,21 @@ impl MemoryManager {
 
             match Self::uffd_prefault(
                 vmm_uffd.fd(),
-                &mut range_idx,
-                &mut page_idx,
+                &mut prefault_cursor,
                 ranges,
                 &mut source,
-                &served_bitmap,
-                &pages_loading,
+                &pages.served,
+                &pages.loading,
             ) {
                 Ok(0) => {
+                    uffd_registry.stop()?;
+
                     let elapsed = prefault_start.elapsed();
                     info!(
                         "UFFD handler: prefault done in {elapsed:.3?} — \
                          prefaulted={pages_prefaulted} served={pages_served} \
                          total={total_pages}"
                     );
-                    prefault_complete.store(true, Ordering::Release);
                     return Ok(());
                 }
                 Ok(prefaulted) => pages_prefaulted += prefaulted,
@@ -1717,40 +2021,31 @@ impl MemoryManager {
 
     fn uffd_prefault(
         uffd_fd: BorrowedFd,
-        range_idx: &mut usize,
-        page_idx: &mut u64,
+        prefault_cursor: &mut u64,
         ranges: &[UffdRange],
         source: &mut Box<dyn UffdMemorySource>,
         served_bitmap: &[AtomicBitmap],
-        pages_loading: &Mutex<HashSet<(usize, u64)>>,
+        pages_loading: &Mutex<BTreeSet<(usize, u64)>>,
     ) -> Result<u64, io::Error> {
-        let mut current_page_idx = *page_idx;
-        let mut current_range_idx = *range_idx;
-
-        'outer: loop {
-            'find_range: loop {
-                if current_page_idx >= ranges[current_range_idx].num_pages() {
-                    if current_range_idx + 1 < ranges.len() {
-                        current_range_idx += 1;
-                        current_page_idx = 0;
-                        continue 'find_range;
-                    }
-
-                    *range_idx = current_range_idx;
-                    *page_idx = current_page_idx;
-                    return Ok(0);
-                }
-                break 'find_range;
+        loop {
+            let mut page_idx = *prefault_cursor;
+            let mut range_idx = 0;
+            while range_idx < ranges.len() && page_idx >= ranges[range_idx].num_pages() {
+                page_idx -= ranges[range_idx].num_pages();
+                range_idx += 1;
+            }
+            if range_idx == ranges.len() {
+                return Ok(0);
             }
 
-            let range = &ranges[current_range_idx];
-            let key = (current_range_idx, current_page_idx);
+            let range = &ranges[range_idx];
+            let key = (range_idx, page_idx);
             let claimed = {
                 let mut loading = pages_loading.lock().unwrap();
 
-                if served_bitmap[current_range_idx].is_bit_set(current_page_idx as usize) {
-                    current_page_idx += 1;
-                    continue 'outer;
+                if served_bitmap[range_idx].is_bit_set(page_idx as usize) {
+                    *prefault_cursor += 1;
+                    continue;
                 }
 
                 loading.insert(key)
@@ -1760,16 +2055,16 @@ impl MemoryManager {
                 // Do not advance the cursor until the page's owner publishes
                 // completion or makes the page available for another attempt.
                 thread::yield_now();
-                continue 'outer;
+                continue;
             }
 
-            let result = source.resolve(uffd_fd, range, current_page_idx);
+            let result = source.resolve(uffd_fd, range, page_idx);
 
             {
                 let mut loading = pages_loading.lock().unwrap();
 
                 if result.is_ok() {
-                    served_bitmap[current_range_idx].set_bit(current_page_idx as usize);
+                    served_bitmap[range_idx].set_bit(page_idx as usize);
                 }
 
                 loading.remove(&key);
@@ -1777,14 +2072,11 @@ impl MemoryManager {
 
             match result {
                 Ok(()) => {
-                    current_page_idx += 1;
-
-                    *range_idx = current_range_idx;
-                    *page_idx = current_page_idx;
+                    *prefault_cursor += 1;
                     return Ok(1);
                 }
                 Err(e) => {
-                    let page_addr = range.page_addr(current_page_idx);
+                    let page_addr = range.page_addr(page_idx);
                     warn!("UFFD prefault: source error at {page_addr:#x}: {e}");
                     return Err(e);
                 }
@@ -1795,22 +2087,16 @@ impl MemoryManager {
     fn validate_memory_config(
         config: &MemoryConfig,
         user_provided_zones: bool,
-    ) -> Result<(u64, Vec<MemoryZoneConfig>, bool), Error> {
+    ) -> Result<(u64, Box<[MemoryZoneConfig]>, bool), Error> {
         let mut allow_mem_hotplug = false;
 
         if user_provided_zones {
-            if config.zones.is_none() {
+            let zones = config.zones.clone();
+            if zones.is_empty() {
                 error!(
                     "User defined memory regions must be provided if the \
                     memory size is 0"
                 );
-                return Err(Error::MissingMemoryZones);
-            }
-
-            // Safe to unwrap as we checked right above there were some
-            // regions.
-            let zones = config.zones.clone().unwrap();
-            if zones.is_empty() {
                 return Err(Error::MissingMemoryZones);
             }
 
@@ -1859,7 +2145,7 @@ impl MemoryManager {
 
             Ok((total_ram_size, zones, allow_mem_hotplug))
         } else {
-            if config.zones.is_some() {
+            if !config.zones.is_empty() {
                 error!(
                     "User defined memory regions can't be provided if the \
                     memory size is not 0"
@@ -1869,6 +2155,12 @@ impl MemoryManager {
 
             if config.hotplug_size.is_some() {
                 allow_mem_hotplug = true;
+                if config.hotplug_method == HotplugMethod::Acpi {
+                    warn!(
+                        "ACPI memory hotplug is deprecated and will be removed in a future release. \
+                         Use --memory hotplug_method=virtio-mem instead."
+                    );
+                }
             }
 
             if let Some(hotplugged_size) = config.hotplugged_size {
@@ -1898,7 +2190,7 @@ impl MemoryManager {
 
             // Create a single zone from the global memory config. This lets
             // us reuse the codepath for user defined memory zones.
-            let zones = vec![MemoryZoneConfig {
+            let zones = Box::new([MemoryZoneConfig {
                 id: String::from(DEFAULT_MEMORY_ZONE),
                 size: config.size,
                 file: None,
@@ -1911,7 +2203,7 @@ impl MemoryManager {
                 prefault: config.prefault,
                 reserve: config.reserve,
                 mergeable: config.mergeable,
-            }];
+            }]);
 
             Ok((config.size, zones, allow_mem_hotplug))
         }
@@ -1921,48 +2213,26 @@ impl MemoryManager {
         let mut list = Vec::new();
 
         for (zone_id, memory_zone) in self.memory_zones.iter() {
-            let mut regions: Vec<(Arc<vm_memory::GuestRegionMmap<AtomicBitmap>>, bool)> =
-                memory_zone
-                    .regions()
-                    .iter()
-                    .map(|r| (Arc::clone(r), false))
-                    .collect();
+            let mut regions: Vec<(Arc<GuestRegion>, bool)> = memory_zone
+                .regions()
+                .iter()
+                .map(|r| (Arc::clone(r), false))
+                .collect();
 
             if let Some(virtio_mem_zone) = memory_zone.virtio_mem_zone() {
                 regions.push((Arc::clone(virtio_mem_zone.region()), true));
             }
 
-            list.push((zone_id.clone(), regions, memory_zone.mergeable));
+            list.push((zone_id.clone(), regions));
         }
 
-        for (zone_id, regions, zone_mergeable) in list {
+        for (zone_id, regions) in list {
             for (region, virtio_mem) in regions {
-                // SAFETY: guaranteed by GuestRegionMmap invariants
-                let slot = unsafe {
-                    self.create_userspace_mapping(
-                        region.start_addr().raw_value(),
-                        region.len().try_into().unwrap(),
-                        region.as_ptr(),
-                        zone_mergeable,
-                        false,
-                        self.log_dirty,
-                        hypervisor::MemoryVisibility::Private,
-                    )
-                }?;
-
-                let file_offset = if let Some(file_offset) = region.file_offset() {
-                    file_offset.start()
-                } else {
-                    0
-                };
-
-                self.guest_ram_mappings.push(GuestRamMapping {
-                    gpa: region.start_addr().raw_value(),
-                    size: region.len(),
-                    slot,
+                region.register().map_err(Error::RegisterGuestRegion)?;
+                self.guest_ram_regions.push(GuestRamRegion {
+                    region: Arc::clone(&region),
                     zone_id: zone_id.clone(),
                     virtio_mem,
-                    file_offset,
                 });
                 self.ram_allocator
                     .allocate(Some(region.start_addr()), region.len(), None)
@@ -2002,32 +2272,19 @@ impl MemoryManager {
     pub fn add_uefi_flash(&mut self) -> Result<(), Error> {
         // The UEFI binary requires a flash device at address 0.
         // 4 MiB memory is mapped to simulate the flash.
-        let uefi_mem_slot = self.allocate_memory_slot();
-        let uefi_region = GuestRegionMmap::new(
+        let uefi_region = GuestRegion::from_mmap(
             MmapRegion::new(layout::UEFI_SIZE as usize).unwrap(),
             layout::UEFI_START,
+            Arc::clone(&self.vm),
+            Arc::clone(self.memory_slot_allocator()),
+            false,
+            false,
+            false,
+            hypervisor::MemoryVisibility::Private,
         )
-        .unwrap();
-        const _: () = assert!(size_of::<usize>() == size_of::<u64>());
-
-        // SAFETY: guaranteed by GuestRegionMmap
-        unsafe {
-            self.vm
-                .create_user_memory_region(
-                    uefi_mem_slot,
-                    uefi_region.start_addr().raw_value(),
-                    uefi_region.len() as usize,
-                    uefi_region.as_ptr(),
-                    false,
-                    false,
-                    hypervisor::MemoryVisibility::Private,
-                )
-                .map_err(Error::CreateUefiFlash)?;
-        }
-        let uefi_flash =
-            GuestMemoryAtomic::new(GuestMemoryMmap::from_regions(vec![uefi_region]).unwrap());
-
-        self.uefi_flash = Some(uefi_flash);
+        .map_err(Error::CreateUefiFlash)?;
+        uefi_region.register().map_err(Error::CreateUefiFlash)?;
+        self.uefi_flash = Some(uefi_region);
 
         Ok(())
     }
@@ -2057,6 +2314,18 @@ impl MemoryManager {
         let (ram_size, zones, allow_mem_hotplug) =
             Self::validate_memory_config(config, user_provided_zones)?;
 
+        let next_memory_slot = Arc::new(AtomicU32::new(
+            restore_data.map_or(0, |data| data.next_memory_slot),
+        ));
+        let memory_slot_allocator = Arc::new(MemorySlotAllocator::new(
+            Arc::clone(&next_memory_slot),
+            Arc::new(Mutex::new(Vec::new())),
+        ));
+        #[cfg(not(feature = "sev_snp"))]
+        let dynamic = true;
+        #[cfg(feature = "sev_snp")]
+        let dynamic = !sev_snp_enabled;
+
         let (
             start_of_device_area,
             boot_ram,
@@ -2064,21 +2333,21 @@ impl MemoryManager {
             arch_mem_regions,
             memory_zones,
             guest_memory,
-            boot_guest_memory,
             hotplug_slots,
-            next_memory_slot,
             selected_slot,
             next_hotplug_slot,
         ) = if let Some(data) = restore_data {
             let (regions, memory_zones) = Self::restore_memory_regions_and_zones(
-                &data.guest_ram_mappings,
+                &data.guest_ram_region_states,
                 &zones,
                 existing_memory_files,
                 config.thp,
+                &vm,
+                &memory_slot_allocator,
+                dynamic,
             )?;
             let guest_memory =
-                GuestMemoryMmap::from_arc_regions(regions).map_err(Error::GuestRegionCollection)?;
-            let boot_guest_memory = guest_memory.clone();
+                GuestMemory::from_arc_regions(regions).map_err(Error::GuestRegionCollection)?;
             (
                 GuestAddress(data.start_of_device_area),
                 data.boot_ram,
@@ -2086,9 +2355,7 @@ impl MemoryManager {
                 data.arch_mem_regions.clone(),
                 memory_zones,
                 guest_memory,
-                boot_guest_memory,
                 data.hotplug_slots.clone(),
-                data.next_memory_slot,
                 data.selected_slot,
                 data.next_hotplug_slot,
             )
@@ -2111,16 +2378,20 @@ impl MemoryManager {
                 })
                 .collect();
 
-            let (mem_regions, mut memory_zones) =
-                Self::create_memory_regions_from_zones(&ram_regions, &zones, config.thp)?;
+            let (mem_regions, mut memory_zones) = Self::create_memory_regions_from_zones(
+                &ram_regions,
+                &zones,
+                config.thp,
+                &vm,
+                &memory_slot_allocator,
+                dynamic,
+            )?;
 
-            let mut guest_memory = GuestMemoryMmap::from_arc_regions(mem_regions)
-                .map_err(Error::GuestRegionCollection)?;
-
-            let boot_guest_memory = guest_memory.clone();
+            let guest_memory =
+                GuestMemory::from_arc_regions(mem_regions).map_err(Error::GuestRegionCollection)?;
 
             let mut start_of_device_area =
-                MemoryManager::start_addr(guest_memory.last_addr(), allow_mem_hotplug)?;
+                MemoryManager::start_addr(guest_memory.memory().last_addr(), allow_mem_hotplug)?;
 
             // Update list of memory zones for resize.
             for zone in zones.iter() {
@@ -2165,10 +2436,15 @@ impl MemoryManager {
                                 zone.host_numa_node,
                                 None,
                                 config.thp,
+                                Arc::clone(&vm),
+                                Arc::clone(&memory_slot_allocator),
+                                zone.mergeable,
+                                dynamic,
+                                hypervisor::MemoryVisibility::Private,
                             )?;
 
-                            guest_memory = guest_memory
-                                .insert_region(Arc::clone(&region))
+                            guest_memory
+                                .add_region(&region)
                                 .map_err(Error::GuestRegionCollection)?;
 
                             let hotplugged_size = zone.hotplugged_size.unwrap_or(0);
@@ -2201,21 +2477,18 @@ impl MemoryManager {
                 arch_mem_regions,
                 memory_zones,
                 guest_memory,
-                boot_guest_memory,
                 hotplug_slots,
-                0,
                 0,
                 0,
             )
         };
 
+        let boot_regions = Self::boot_regions(&memory_zones)?;
         prefault::prefault_regions(&Self::prefault_regions_from_zones(
             &zones,
             &memory_zones,
             prefault,
         )?)?;
-
-        let guest_memory = GuestMemoryAtomic::new(guest_memory);
 
         let allocator = Arc::new(Mutex::new(
             SystemAllocator::new(
@@ -2228,14 +2501,11 @@ impl MemoryManager {
                     X86_64_IRQ_BASE,
                     ioapic::NUM_IOAPIC_PINS as u32 - X86_64_IRQ_BASE,
                 )],
+                #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+                arch::IRQ_BASE,
             )
             .ok_or(Error::CreateSystemAllocator)?,
         ));
-
-        #[cfg(not(feature = "sev_snp"))]
-        let dynamic = true;
-        #[cfg(feature = "sev_snp")]
-        let dynamic = !sev_snp_enabled;
 
         let acpi_address = if dynamic
             && config.hotplug_method == HotplugMethod::Acpi
@@ -2258,10 +2528,10 @@ impl MemoryManager {
 
         #[allow(unused_mut)]
         let mut memory_manager = MemoryManager {
-            boot_guest_memory,
+            boot_regions,
             guest_memory,
-            next_memory_slot: Arc::new(AtomicU32::new(next_memory_slot)),
-            memory_slot_free_list: Arc::new(Mutex::new(Vec::new())),
+            next_memory_slot,
+            memory_slot_allocator,
             start_of_device_area,
             end_of_device_area,
             end_of_ram_area,
@@ -2284,7 +2554,7 @@ impl MemoryManager {
             snapshot_memory_ranges: MemoryRangeTable::default(),
             cow_source: None,
             memory_zones,
-            guest_ram_mappings: Vec::new(),
+            guest_ram_regions: Vec::new(),
             uffd_handler: None,
             acpi_address,
             log_dirty: dynamic, // Cannot log dirty pages on a CVM
@@ -2331,11 +2601,17 @@ impl MemoryManager {
 
             if !mem_snapshot.memory_ranges.is_empty() {
                 match memory_restore_mode {
-                    MemoryRestoreMode::OnDemand => mm.lock().unwrap().restore_by_uffd(
-                        &memory_file_path,
-                        &mem_snapshot.memory_ranges,
-                        exit_evt,
-                    )?,
+                    MemoryRestoreMode::OnDemand
+                    | MemoryRestoreMode::OnDemandNoBackgroundFetchPages => {
+                        let background_fetch_pages =
+                            memory_restore_mode == MemoryRestoreMode::OnDemand;
+                        mm.lock().unwrap().restore_by_uffd(
+                            &memory_file_path,
+                            &mem_snapshot.memory_ranges,
+                            background_fetch_pages,
+                            exit_evt,
+                        )?;
+                    }
                     MemoryRestoreMode::CopyOnWrite => mm
                         .lock()
                         .unwrap()
@@ -2398,7 +2674,7 @@ impl MemoryManager {
         hugepage_size: Option<u64>,
     ) -> Result<FileOffset, Error> {
         let fd = Self::memfd_create(
-            &ffi::CString::new("ch_ram").unwrap(),
+            c"ch_ram",
             libc::MFD_CLOEXEC
                 | libc::MFD_ALLOW_SEALING
                 | if hugepages {
@@ -2573,7 +2849,12 @@ impl MemoryManager {
         host_numa_node: Option<u32>,
         existing_memory_file: Option<File>,
         thp: bool,
-    ) -> Result<Arc<GuestRegionMmap>, Error> {
+        vm: Arc<dyn hypervisor::Vm>,
+        slot_allocator: Arc<MemorySlotAllocator>,
+        mergeable: bool,
+        log_dirty: bool,
+        visibility: hypervisor::MemoryVisibility,
+    ) -> Result<Arc<GuestRegion>, Error> {
         let r = Self::create_ram_region_raw(
             backing_file,
             file_offset,
@@ -2587,9 +2868,18 @@ impl MemoryManager {
             thp,
         )?;
 
-        Ok(Arc::new(GuestRegionMmap::new(r, start_addr).ok_or(
-            Error::GuestMemory(MmapError::InvalidGuestAddress(start_addr)),
-        )?))
+        let region = GuestRegion::from_mmap(
+            r,
+            start_addr,
+            vm,
+            slot_allocator,
+            mergeable,
+            false,
+            log_dirty,
+            visibility,
+        )
+        .map_err(Error::RegisterGuestRegion)?;
+        Ok(Arc::new(region))
     }
 
     // Duplicate of `memory_zone_get_align_size` that does not require a `zone`
@@ -2598,8 +2888,7 @@ impl MemoryManager {
         hugepages: bool,
         hugepage_size: Option<u64>,
     ) -> Result<u64, Error> {
-        // SAFETY: FFI call. Trivially safe.
-        let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) as u64 };
+        let page_size = get_page_size();
         match (hugepages, hugepage_size, backing_file) {
             (false, _, _) => Ok(page_size),
             (true, Some(hugepage_size), _) => Ok(hugepage_size),
@@ -2620,18 +2909,6 @@ impl MemoryManager {
                 Ok(align_size)
             }
         }
-    }
-
-    // Update the GuestMemoryMmap with the new range
-    fn add_region(&mut self, region: Arc<GuestRegionMmap>) -> Result<(), Error> {
-        let guest_memory = self
-            .guest_memory
-            .memory()
-            .insert_region(region)
-            .map_err(Error::GuestRegionCollection)?;
-        self.guest_memory.lock().unwrap().replace(guest_memory);
-
-        Ok(())
     }
 
     //
@@ -2672,7 +2949,7 @@ impl MemoryManager {
         &mut self,
         start_addr: GuestAddress,
         size: usize,
-    ) -> Result<Arc<GuestRegionMmap>, Error> {
+    ) -> Result<Arc<GuestRegion>, Error> {
         // Allocate memory for the region
         let region = MemoryManager::create_ram_region(
             &None,
@@ -2686,6 +2963,13 @@ impl MemoryManager {
             None,
             None,
             self.thp,
+            Arc::clone(&self.vm),
+            Arc::clone(self.memory_slot_allocator()),
+            self.memory_zones
+                .get(DEFAULT_MEMORY_ZONE)
+                .map_or(self.mergeable, |z| z.mergeable),
+            self.log_dirty,
+            hypervisor::MemoryVisibility::Private,
         )?;
 
         if self.prefault {
@@ -2699,37 +2983,25 @@ impl MemoryManager {
             }])?;
         }
 
-        // Map it into the guest
-        // SAFETY: guaranteed by GuestMmapRegion invariants
-        let slot = unsafe {
-            self.create_userspace_mapping(
-                region.start_addr().0,
-                region.len().try_into().unwrap(),
-                region.as_ptr(),
-                self.memory_zones
-                    .get(DEFAULT_MEMORY_ZONE)
-                    .map_or(self.mergeable, |z| z.mergeable),
-                false,
-                self.log_dirty,
-                hypervisor::MemoryVisibility::Private,
-            )
-        }?;
-        self.guest_ram_mappings.push(GuestRamMapping {
-            gpa: region.start_addr().raw_value(),
-            size: region.len(),
-            slot,
+        region.register().map_err(Error::RegisterGuestRegion)?;
+        self.guest_memory
+            .add_region(&region)
+            .map_err(Error::GuestRegionCollection)?;
+
+        self.guest_ram_regions.push(GuestRamRegion {
+            region: Arc::clone(&region),
             zone_id: DEFAULT_MEMORY_ZONE.to_string(),
             virtio_mem: false,
-            file_offset: 0,
         });
-
-        self.add_region(Arc::clone(&region))?;
 
         Ok(region)
     }
 
-    fn hotplug_ram_region(&mut self, size: usize) -> Result<Arc<GuestRegionMmap>, Error> {
+    fn hotplug_ram_region(&mut self, size: usize) -> Result<Arc<GuestRegion>, Error> {
         info!("Hotplugging new RAM: {size}");
+        if self.restoring() {
+            return Err(Error::HotplugDuringRestore);
+        }
 
         // Check that there is a free slot
         if self.next_hotplug_slot >= HOTPLUG_COUNT {
@@ -2755,7 +3027,17 @@ impl MemoryManager {
             ));
         }
 
-        let start_addr = MemoryManager::start_addr(self.guest_memory.memory().last_addr(), true)?;
+        let end = if let Some(slot) = self.hotplug_slots[..self.next_hotplug_slot].last() {
+            GuestAddress(slot.base)
+                .checked_add(slot.length.checked_sub(1).ok_or(Error::InvalidSize)?)
+                .ok_or(Error::GuestAddressOverFlow)?
+        } else {
+            self.boot_regions
+                .last()
+                .ok_or(Error::InvalidMemoryParameters)?
+                .last_addr()
+        };
+        let start_addr = Self::start_addr(end, true)?;
         let start_addr = GuestAddress(base_clear_of_reserved(
             &self.arch_mem_regions,
             start_addr.0,
@@ -2798,20 +3080,24 @@ impl MemoryManager {
         Ok(region)
     }
 
-    pub fn guest_memory(&self) -> GuestMemoryAtomic<GuestMemoryMmap> {
+    pub fn guest_memory(&self) -> GuestMemory {
         self.guest_memory.clone()
     }
 
-    pub fn boot_guest_memory(&self) -> GuestMemoryMmap {
-        self.boot_guest_memory.clone()
+    pub fn boot_guest_memory(&self) -> GuestRegionCollection<GuestRegion> {
+        GuestRegionCollection::from_arc_regions(self.boot_regions.clone())
+            .expect("Boot regions are a non-empty, sorted subset of the initial guest memory")
     }
 
     pub fn allocator(&self) -> Arc<Mutex<SystemAllocator>> {
         Arc::clone(&self.allocator)
     }
 
-    pub fn reserved_regions(&self) -> Vec<(u64, u64)> {
+    pub fn reserved_ranges(&self) -> Vec<Range<u64>> {
         reserved_spans(&self.arch_mem_regions)
+            .into_iter()
+            .map(|(base, end)| base..end)
+            .collect()
     }
 
     pub fn start_of_device_area(&self) -> GuestAddress {
@@ -2822,164 +3108,8 @@ impl MemoryManager {
         self.end_of_device_area
     }
 
-    pub fn memory_slot_allocator(&mut self) -> MemorySlotAllocator {
-        let memory_slot_free_list = Arc::clone(&self.memory_slot_free_list);
-        let next_memory_slot = Arc::clone(&self.next_memory_slot);
-        MemorySlotAllocator::new(next_memory_slot, memory_slot_free_list)
-    }
-
-    pub fn allocate_memory_slot(&mut self) -> u32 {
-        self.memory_slot_allocator().next_memory_slot()
-    }
-
-    /// # Safety
-    ///
-    /// `userspace_addr` and `memory_size` must be and remain valid
-    /// until `remove_userspace_mapping` is called.
-    #[expect(clippy::too_many_arguments)]
-    pub unsafe fn create_userspace_mapping(
-        &mut self,
-        guest_phys_addr: u64,
-        memory_size: usize,
-        userspace_addr: *mut u8,
-        mergeable: bool,
-        readonly: bool,
-        log_dirty: bool,
-        visibility: hypervisor::MemoryVisibility,
-    ) -> Result<u32, Error> {
-        let slot = self.allocate_memory_slot();
-
-        info!(
-            "Creating userspace mapping: {guest_phys_addr:x} -> {userspace_addr_:x} {memory_size:x}, slot {slot}",
-            userspace_addr_ = userspace_addr as u64
-        );
-
-        // SAFETY: caller promises parameters are correct.
-        unsafe {
-            self.vm
-                .create_user_memory_region(
-                    slot,
-                    guest_phys_addr,
-                    memory_size,
-                    userspace_addr,
-                    readonly,
-                    log_dirty,
-                    visibility,
-                )
-                .map_err(Error::CreateUserMemoryRegion)?;
-        }
-
-        // SAFETY: the address and size are valid since the
-        // mmap succeeded.
-        let ret = unsafe {
-            libc::madvise(
-                userspace_addr.cast(),
-                memory_size as libc::size_t,
-                libc::MADV_DONTDUMP,
-            )
-        };
-        if ret != 0 {
-            let e = io::Error::last_os_error();
-            warn!("Failed to mark mapping as MADV_DONTDUMP: {e}");
-        }
-
-        // Mark the pages as mergeable if explicitly asked for.
-        if mergeable {
-            // SAFETY: the address and size are valid since the
-            // mmap succeeded.
-            let ret = unsafe {
-                libc::madvise(
-                    userspace_addr.cast(),
-                    memory_size as libc::size_t,
-                    libc::MADV_MERGEABLE,
-                )
-            };
-            if ret != 0 {
-                let err = io::Error::last_os_error();
-                // Safe to unwrap because the error is constructed with
-                // last_os_error(), which ensures the output will be Some().
-                let errno = err.raw_os_error().unwrap();
-                if errno == libc::EINVAL {
-                    warn!("kernel not configured with CONFIG_KSM");
-                } else {
-                    warn!("madvise error: {err}");
-                }
-                warn!("failed to mark pages as mergeable");
-            }
-        }
-
-        info!(
-            "Created userspace mapping: {guest_phys_addr:x} -> {userspace_addr_:x} {memory_size:x}",
-            userspace_addr_ = userspace_addr as u64
-        );
-
-        Ok(slot)
-    }
-
-    /// # Safety
-    ///
-    /// `userspace_addr` and `memory_size` must have previously been passed
-    /// to `create_userspace_mapping`.
-    ///
-    /// # Errors
-    ///
-    /// If this function fails there is no way to clean up resources and you
-    /// should probably crash the process.
-    pub unsafe fn remove_userspace_mapping(
-        &mut self,
-        guest_phys_addr: u64,
-        memory_size: usize,
-        userspace_addr: *mut u8,
-        mergeable: bool,
-        slot: u32,
-    ) -> Result<(), Error> {
-        // SAFETY: Caller promises parameters are correct.
-        unsafe {
-            self.vm
-                .remove_user_memory_region(
-                    slot,
-                    guest_phys_addr,
-                    memory_size,
-                    userspace_addr,
-                    false, /* readonly -- don't care */
-                )
-                .map_err(Error::RemoveUserMemoryRegion)?;
-        }
-
-        // Mark the pages as unmergeable if there were previously marked as
-        // mergeable.
-        if mergeable {
-            // SAFETY: the address and size are valid as the region was
-            // previously advised.
-            let ret = unsafe {
-                libc::madvise(
-                    userspace_addr.cast(),
-                    memory_size as libc::size_t,
-                    libc::MADV_UNMERGEABLE,
-                )
-            };
-            if ret != 0 {
-                let err = io::Error::last_os_error();
-                // Safe to unwrap because the error is constructed with
-                // last_os_error(), which ensures the output will be Some().
-                let errno = err.raw_os_error().unwrap();
-                if errno == libc::EINVAL {
-                    warn!("kernel not configured with CONFIG_KSM");
-                } else {
-                    warn!("madvise error: {err}");
-                }
-                warn!("failed to mark pages as unmergeable");
-            }
-        }
-
-        info!(
-            "Removed userspace mapping: {guest_phys_addr:x} -> {userspace_addr_:x} {memory_size:x}",
-            userspace_addr_ = userspace_addr as u64
-        );
-
-        self.memory_slot_allocator().free_memory_slot(slot);
-
-        Ok(())
+    pub fn memory_slot_allocator(&self) -> &Arc<MemorySlotAllocator> {
+        &self.memory_slot_allocator
     }
 
     pub fn virtio_mem_resize(&mut self, id: &str, size: u64) -> Result<(), Error> {
@@ -3011,7 +3141,7 @@ impl MemoryManager {
     /// guest memory, the new region is returned to the caller. The virtio-mem
     /// use case never adds a new region as the whole hotpluggable memory has
     /// already been allocated at boot time.
-    pub fn resize(&mut self, desired_ram: u64) -> Result<Option<Arc<GuestRegionMmap>>, Error> {
+    pub fn resize(&mut self, desired_ram: u64) -> Result<Option<Arc<GuestRegion>>, Error> {
         if self.user_provided_zones {
             error!(
                 "Not allowed to resize guest memory when backed with user \
@@ -3020,7 +3150,7 @@ impl MemoryManager {
             return Err(Error::InvalidResizeWithMemoryZones);
         }
 
-        let mut region: Option<Arc<GuestRegionMmap>> = None;
+        let mut region: Option<Arc<GuestRegion>> = None;
         match self.hotplug_method {
             HotplugMethod::VirtioMem => {
                 if desired_ram < self.boot_ram {
@@ -3181,7 +3311,11 @@ impl MemoryManager {
     pub fn snapshot_data(&self) -> MemoryManagerSnapshotData {
         MemoryManagerSnapshotData {
             memory_ranges: self.snapshot_memory_ranges.clone(),
-            guest_ram_mappings: self.guest_ram_mappings.clone(),
+            guest_ram_region_states: self
+                .guest_ram_regions
+                .iter()
+                .map(GuestRamRegionState::from)
+                .collect(),
             start_of_device_area: self.start_of_device_area.0,
             boot_ram: self.boot_ram,
             current_ram: self.current_ram,
@@ -3193,17 +3327,20 @@ impl MemoryManager {
         }
     }
 
+    /// Restore the final ACPI state after migration has populated guest memory.
+    pub(crate) fn restore_state(&mut self, snapshot: &Snapshot) -> Result<(), MigratableError> {
+        let state: MemoryManagerSnapshotData = snapshot.to_state()?;
+        self.hotplug_slots = state.hotplug_slots;
+        self.selected_slot = state.selected_slot;
+        self.next_hotplug_slot = state.next_hotplug_slot;
+        Ok(())
+    }
+
     pub fn memory_slot_fds(&self) -> HashMap<u32, RawFd> {
         let mut memory_slot_fds = HashMap::new();
-        for guest_ram_mapping in &self.guest_ram_mappings {
-            let slot = guest_ram_mapping.slot;
-            let guest_memory = self.guest_memory.memory();
-            let file = guest_memory
-                .find_region(GuestAddress(guest_ram_mapping.gpa))
-                .unwrap()
-                .file_offset()
-                .unwrap()
-                .file();
+        for guest_ram_region in &self.guest_ram_regions {
+            let slot = guest_ram_region.region.slot().unwrap();
+            let file = guest_ram_region.region.file_offset().unwrap().file();
             memory_slot_fds.insert(slot, file.as_raw_fd());
         }
         memory_slot_fds
@@ -3214,30 +3351,34 @@ impl MemoryManager {
     }
 
     pub fn num_guest_ram_mappings(&self) -> u32 {
-        self.guest_ram_mappings.len() as u32
+        self.guest_ram_regions.len() as u32
     }
 
     #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
-    pub fn uefi_flash(&self) -> GuestMemoryAtomic<GuestMemoryMmap> {
-        self.uefi_flash.as_ref().unwrap().clone()
+    pub fn uefi_flash(&self) -> &GuestRegion {
+        self.uefi_flash.as_ref().unwrap()
     }
 
     #[cfg(all(target_arch = "x86_64", feature = "guest_debug"))]
     pub fn coredump_memory_regions(&self, mem_offset: u64) -> CoredumpMemoryRegions {
-        let mut mapping_sorted_by_gpa = self.guest_ram_mappings.clone();
-        mapping_sorted_by_gpa.sort_by_key(|m| m.gpa);
+        let mut regions: Vec<_> = self
+            .guest_ram_regions
+            .iter()
+            .map(|guest_ram_region| &guest_ram_region.region)
+            .collect();
+        regions.sort_unstable_by_key(|region| region.start_addr());
 
         let mut mem_offset_in_elf = mem_offset;
         let mut ram_maps = BTreeMap::new();
-        for mapping in mapping_sorted_by_gpa.iter() {
+        for region in regions {
             ram_maps.insert(
-                mapping.gpa,
+                region.start_addr().raw_value(),
                 CoredumpMemoryRegion {
                     mem_offset_in_elf,
-                    mem_size: mapping.size,
+                    mem_size: region.len(),
                 },
             );
-            mem_offset_in_elf += mapping.size;
+            mem_offset_in_elf += region.len();
         }
 
         CoredumpMemoryRegions { ram_maps }
@@ -3668,14 +3809,17 @@ impl Pausable for MemoryManager {}
 
 impl Drop for MemoryManager {
     fn drop(&mut self) {
-        self.stop_uffd_handler();
+        if let Some(uffd_handler) = self.uffd_handler.take() {
+            Self::stop_uffd_workers(&uffd_handler.uffd_registry, uffd_handler.workers);
+        }
     }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct MemoryManagerSnapshotData {
     memory_ranges: MemoryRangeTable,
-    guest_ram_mappings: Vec<GuestRamMapping>,
+    #[serde(alias = "guest_ram_mappings")]
+    guest_ram_region_states: Vec<GuestRamRegionState>,
     start_of_device_area: u64,
     boot_ram: u64,
     current_ram: u64,
@@ -3744,7 +3888,7 @@ impl Transportable for MemoryManager {
             && source.ranges == self.snapshot_memory_ranges
         {
             match clone_file_range(&source.file, &memory_file, total_len) {
-                Ok(()) => return write_private_pages(&guest_memory, source, &mut memory_file),
+                Ok(()) => return write_private_pages(&*guest_memory, source, &mut memory_file),
                 Err(e) => {
                     warn!("Snapshot: restore source not cloned, writing all guest memory: {e}");
                 }
@@ -3790,7 +3934,7 @@ impl Transportable for MemoryManager {
                 // Dense fallback: anonymous mmap or hugetlbfs (no
                 // SEEK_HOLE).
                 write_guest_range(
-                    &guest_memory,
+                    &*guest_memory,
                     &mut memory_file,
                     file_cursor,
                     range.gpa,
@@ -3807,28 +3951,37 @@ impl Transportable for MemoryManager {
 }
 
 impl Migratable for MemoryManager {
-    // Start the dirty log in the hypervisor (kvm/mshv).
-    // Also, reset the dirty bitmap logged by the vmm.
-    // Just before we do a bulk copy we want to start/clear the dirty log so that
-    // pages touched during our bulk copy are tracked.
+    // Track writes made while the bulk copy is in progress.
     fn start_dirty_log(&mut self) -> result::Result<(), MigratableError> {
-        self.vm
-            .start_dirty_log()
-            .context("Error starting VM dirty log")
-            .map_err(MigratableError::MigrateSend)?;
-
-        for r in self.guest_memory.memory().iter() {
-            (**r).bitmap().reset();
+        for guest_ram_region in &self.guest_ram_regions {
+            let region = &guest_ram_region.region;
+            region
+                .start_dirty_log()
+                .with_context(|| {
+                    format!(
+                        "Error starting dirty log at {:#x}",
+                        region.start_addr().raw_value()
+                    )
+                })
+                .map_err(MigratableError::MigrateSend)?;
         }
 
         Ok(())
     }
 
     fn stop_dirty_log(&mut self) -> result::Result<(), MigratableError> {
-        self.vm
-            .stop_dirty_log()
-            .context("Error stopping VM dirty log")
-            .map_err(MigratableError::MigrateSend)?;
+        for guest_ram_region in &self.guest_ram_regions {
+            let region = &guest_ram_region.region;
+            region
+                .stop_dirty_log()
+                .with_context(|| {
+                    format!(
+                        "Error stopping dirty log at {:#x}",
+                        region.start_addr().raw_value()
+                    )
+                })
+                .map_err(MigratableError::MigrateSend)?;
+        }
 
         Ok(())
     }
@@ -3838,26 +3991,16 @@ impl Migratable for MemoryManager {
     fn dirty_log(&mut self) -> result::Result<MemoryRangeTable, MigratableError> {
         let page_size = get_page_size();
         let mut table = MemoryRangeTable::default();
-        for r in &self.guest_ram_mappings {
+        for guest_ram_region in &self.guest_ram_regions {
+            let region: &GuestRegion = guest_ram_region.region.as_ref();
+            let gpa = region.start_addr().raw_value();
+            let slot = region.slot().unwrap();
             let vm_dirty_bitmap = self
                 .vm
-                .get_dirty_log(r.slot, r.gpa, r.size)
+                .get_dirty_log(slot, gpa, region.len())
                 .context("Error getting VM dirty log")
                 .map_err(MigratableError::MigrateSend)?;
-            let vmm_dirty_bitmap = match self.guest_memory.memory().find_region(GuestAddress(r.gpa))
-            {
-                Some(region) => {
-                    assert_eq!(region.start_addr().raw_value(), r.gpa);
-                    assert_eq!(region.len(), r.size);
-                    (**region).bitmap().get_and_reset()
-                }
-                None => {
-                    return Err(MigratableError::MigrateSend(anyhow!(
-                        "Error finding 'guest memory region' with address {:x}",
-                        r.gpa
-                    )));
-                }
-            };
+            let vmm_dirty_bitmap = region.deref().bitmap().get_and_reset();
 
             let dirty_bitmap = vm_dirty_bitmap
                 .iter()
@@ -3865,12 +4008,12 @@ impl Migratable for MemoryManager {
                 .map(|(x, y)| x | y);
 
             let ranges_before = table.ranges().len();
-            table.extend_from_dirty_bitmap(dirty_bitmap, r.gpa, page_size);
+            table.extend_from_dirty_bitmap(dirty_bitmap, gpa, page_size);
             let slot_ranges = &table.ranges()[ranges_before..];
 
             trace!(
                 "Dirty memory range table for slot {}: ranges = {} size = {} KiB",
-                r.slot,
+                slot,
                 slot_ranges.len(),
                 slot_ranges.iter().map(|r| r.length).sum::<u64>() / 1024,
             );
@@ -3880,8 +4023,8 @@ impl Migratable for MemoryManager {
 }
 
 // Streams guest memory `[gpa, gpa + length)` into `file` at `file_offset`.
-fn write_guest_range(
-    guest_memory: &GuestMemoryMmap,
+fn write_guest_range<M: GuestMemoryBackend>(
+    guest_memory: &M,
     file: &mut File,
     file_offset: u64,
     gpa: u64,
@@ -3905,8 +4048,8 @@ fn write_guest_range(
 
 // Writes the guest pages that no longer read from the restore source over
 // the clone of that source in `file`.
-fn write_private_pages(
-    guest_memory: &GuestMemoryMmap,
+fn write_private_pages<M: GuestMemoryBackend>(
+    guest_memory: &M,
     source: &CowSource,
     file: &mut File,
 ) -> result::Result<(), MigratableError> {
@@ -3939,12 +4082,11 @@ fn write_private_pages(
 // single plain private-anonymous guest region — the MAP_FIXED overlay
 // preconditions. File-backed regions are rejected: their stale mapping
 // metadata would misdirect a later snapshot or fd consumer.
-fn is_restore_cow_compatible(
-    guest_memory: &GuestMemoryMmap,
+fn is_restore_cow_compatible<M: GuestMemoryBackend>(
+    guest_memory: &M,
     saved_regions: &MemoryRangeTable,
 ) -> bool {
-    // SAFETY: sysconf(_SC_PAGESIZE) has no failure mode relevant here.
-    let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as u64;
+    let page_size = get_page_size();
     let mut file_offset: u64 = 0;
     for range in saved_regions.ranges() {
         if !file_offset.is_multiple_of(page_size)
@@ -3975,8 +4117,8 @@ fn is_restore_cow_compatible(
 // Maps each saved range over its guest RAM window, re-applying the owning
 // region's reserve policy and the THP policy. Ranges must have passed
 // `is_restore_cow_compatible`.
-fn do_mmap_cow_saved_regions(
-    guest_memory: &GuestMemoryMmap,
+fn do_mmap_cow_saved_regions<M: GuestMemoryBackend<R = GuestRegion>>(
+    guest_memory: &M,
     memory_file: &File,
     saved_regions: &MemoryRangeTable,
     thp: bool,
@@ -4103,11 +4245,6 @@ mod tests {
         }
     }
 
-    fn page_size() -> u64 {
-        // SAFETY: sysconf(_SC_PAGESIZE) has no failure mode relevant here.
-        unsafe { libc::sysconf(libc::_SC_PAGESIZE) as u64 }
-    }
-
     fn new_served_bitmap(ranges: &[UffdRange]) -> Vec<AtomicBitmap> {
         ranges
             .iter()
@@ -4122,7 +4259,7 @@ mod tests {
 
     #[test]
     fn uffd_prefault_skips_present_pages_and_crosses_ranges() {
-        let page = page_size();
+        let page = get_page_size();
         let ranges = [
             UffdRange {
                 host_addr: 0x10_0000,
@@ -4139,7 +4276,7 @@ mod tests {
         ];
         let served_bitmap = new_served_bitmap(&ranges);
         served_bitmap[0].set_bit(0);
-        let pages_loading = Mutex::new(HashSet::new());
+        let pages_loading = Mutex::new(BTreeSet::new());
 
         let attempts = Arc::new(Mutex::new(Vec::new()));
         let mut source: Box<dyn UffdMemorySource> = Box::new(RecordingUffdMemorySource {
@@ -4147,14 +4284,12 @@ mod tests {
             fail_next: false,
         });
         let uffd_file = tempfile::tempfile().unwrap();
-        let mut range_idx = 0;
-        let mut page_idx = 0;
+        let mut prefault_cursor = 0;
 
         assert_eq!(
             MemoryManager::uffd_prefault(
                 uffd_file.as_fd(),
-                &mut range_idx,
-                &mut page_idx,
+                &mut prefault_cursor,
                 &ranges,
                 &mut source,
                 &served_bitmap,
@@ -4163,13 +4298,12 @@ mod tests {
             .unwrap(),
             1
         );
-        assert_eq!((range_idx, page_idx), (0, 2));
+        assert_eq!(prefault_cursor, 2);
 
         assert_eq!(
             MemoryManager::uffd_prefault(
                 uffd_file.as_fd(),
-                &mut range_idx,
-                &mut page_idx,
+                &mut prefault_cursor,
                 &ranges,
                 &mut source,
                 &served_bitmap,
@@ -4178,13 +4312,12 @@ mod tests {
             .unwrap(),
             1
         );
-        assert_eq!((range_idx, page_idx), (1, 1));
+        assert_eq!(prefault_cursor, 3);
 
         assert_eq!(
             MemoryManager::uffd_prefault(
                 uffd_file.as_fd(),
-                &mut range_idx,
-                &mut page_idx,
+                &mut prefault_cursor,
                 &ranges,
                 &mut source,
                 &served_bitmap,
@@ -4193,7 +4326,7 @@ mod tests {
             .unwrap(),
             0
         );
-        assert_eq!((range_idx, page_idx), (1, 1));
+        assert_eq!(prefault_cursor, 3);
         assert_eq!(
             *attempts.lock().unwrap(),
             vec![(ranges[0].host_addr, 1), (ranges[1].host_addr, 0)]
@@ -4202,7 +4335,7 @@ mod tests {
 
     #[test]
     fn uffd_prefault_retries_page_after_source_failure() {
-        let page = page_size();
+        let page = get_page_size();
         let ranges = [UffdRange {
             host_addr: 0x10_0000,
             length: page,
@@ -4210,20 +4343,18 @@ mod tests {
             page_size: page,
         }];
         let served_bitmap = new_served_bitmap(&ranges);
-        let pages_loading = Mutex::new(HashSet::new());
+        let pages_loading = Mutex::new(BTreeSet::new());
         let attempts = Arc::new(Mutex::new(Vec::new()));
         let mut source: Box<dyn UffdMemorySource> = Box::new(RecordingUffdMemorySource {
             attempts: Arc::clone(&attempts),
             fail_next: true,
         });
         let uffd_file = tempfile::tempfile().unwrap();
-        let mut range_idx = 0;
-        let mut page_idx = 0;
+        let mut prefault_cursor = 0;
 
         let error = MemoryManager::uffd_prefault(
             uffd_file.as_fd(),
-            &mut range_idx,
-            &mut page_idx,
+            &mut prefault_cursor,
             &ranges,
             &mut source,
             &served_bitmap,
@@ -4231,15 +4362,14 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(error.to_string(), "test source failure");
-        assert_eq!((range_idx, page_idx), (0, 0));
+        assert_eq!(prefault_cursor, 0);
         assert!(pages_loading.lock().unwrap().is_empty());
         assert!(!served_bitmap[0].is_bit_set(0));
 
         assert_eq!(
             MemoryManager::uffd_prefault(
                 uffd_file.as_fd(),
-                &mut range_idx,
-                &mut page_idx,
+                &mut prefault_cursor,
                 &ranges,
                 &mut source,
                 &served_bitmap,
@@ -4248,7 +4378,7 @@ mod tests {
             .unwrap(),
             1
         );
-        assert_eq!((range_idx, page_idx), (0, 1));
+        assert_eq!(prefault_cursor, 1);
         assert!(pages_loading.lock().unwrap().is_empty());
         assert!(served_bitmap[0].is_bit_set(0));
         assert_eq!(
@@ -4259,8 +4389,10 @@ mod tests {
 
     #[test]
     fn cow_restore_maps_data_and_reads_holes_as_zero() {
-        let page = page_size();
-        let gm = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), (2 * page) as usize)]).unwrap();
+        let page = get_page_size();
+        let gm = GuestMemory::from_ranges(&[(GuestAddress(0), (2 * page) as usize)])
+            .unwrap()
+            .memory();
 
         let mut file = tempfile::tempfile().unwrap();
         file.write_all(&vec![0xabu8; page as usize]).unwrap();
@@ -4273,8 +4405,8 @@ mod tests {
             length: 2 * page,
         });
 
-        assert!(is_restore_cow_compatible(&gm, &table));
-        do_mmap_cow_saved_regions(&gm, &file, &table, false).unwrap();
+        assert!(is_restore_cow_compatible(&*gm, &table));
+        do_mmap_cow_saved_regions(&*gm, &file, &table, false).unwrap();
 
         assert_eq!(gm.read_obj::<u8>(GuestAddress(0)).unwrap(), 0xab);
         assert_eq!(gm.read_obj::<u8>(GuestAddress(page - 1)).unwrap(), 0xab);
@@ -4291,8 +4423,10 @@ mod tests {
 
     #[test]
     fn cow_snapshot_writes_private_pages_over_the_source() {
-        let page = page_size();
-        let gm = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), (16 * page) as usize)]).unwrap();
+        let page = get_page_size();
+        let gm = GuestMemory::from_ranges(&[(GuestAddress(0), (16 * page) as usize)])
+            .unwrap()
+            .memory();
         let mut file = tempfile::tempfile().unwrap();
         for i in 0..16u8 {
             file.write_all(&vec![i + 1; page as usize]).unwrap();
@@ -4302,7 +4436,7 @@ mod tests {
             gpa: 0,
             length: 16 * page,
         });
-        do_mmap_cow_saved_regions(&gm, &file, &ranges, false).unwrap();
+        do_mmap_cow_saved_regions(&*gm, &file, &ranges, false).unwrap();
         let source = CowSource {
             file,
             ranges,
@@ -4316,7 +4450,7 @@ mod tests {
         let mut content = vec![0u8; (16 * page) as usize];
         source.file.read_exact_at(&mut content, 0).unwrap();
         snapshot.write_all(&content).unwrap();
-        write_private_pages(&gm, &source, &mut snapshot).unwrap();
+        write_private_pages(&*gm, &source, &mut snapshot).unwrap();
 
         let mut got = vec![0u8; (16 * page) as usize];
         snapshot.read_exact_at(&mut got, 0).unwrap();
@@ -4329,27 +4463,29 @@ mod tests {
 
     #[test]
     fn cow_restore_rejects_unaligned_or_out_of_region_ranges() {
-        let page = page_size();
-        let gm = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), page as usize)]).unwrap();
+        let page = get_page_size();
+        let gm = GuestMemory::from_ranges(&[(GuestAddress(0), page as usize)])
+            .unwrap()
+            .memory();
 
         let mut unaligned = MemoryRangeTable::default();
         unaligned.push(MemoryRange {
             gpa: 1,
             length: page,
         });
-        assert!(!is_restore_cow_compatible(&gm, &unaligned));
+        assert!(!is_restore_cow_compatible(&*gm, &unaligned));
 
         let mut spanning = MemoryRangeTable::default();
         spanning.push(MemoryRange {
             gpa: 0,
             length: 2 * page,
         });
-        assert!(!is_restore_cow_compatible(&gm, &spanning));
+        assert!(!is_restore_cow_compatible(&*gm, &spanning));
     }
 
     #[test]
     fn cow_restore_rejects_file_backed_region() {
-        let page = page_size();
+        let page = get_page_size();
         let backing = tempfile::tempfile().unwrap();
         backing.set_len(page).unwrap();
         let region = MmapRegion::build(
@@ -4359,22 +4495,25 @@ mod tests {
             libc::MAP_SHARED,
         )
         .unwrap();
-        let gm = GuestMemoryMmap::from_regions(vec![
-            GuestRegionMmap::new(region, GuestAddress(0)).unwrap(),
+        let gm = GuestMemory::from_regions(vec![
+            vm_memory::GuestRegionMmap::new(region, GuestAddress(0))
+                .unwrap()
+                .into(),
         ])
-        .unwrap();
+        .unwrap()
+        .memory();
 
         let mut table = MemoryRangeTable::default();
         table.push(MemoryRange {
             gpa: 0,
             length: page,
         });
-        assert!(!is_restore_cow_compatible(&gm, &table));
+        assert!(!is_restore_cow_compatible(&*gm, &table));
     }
 
     #[test]
     fn cow_restore_honors_region_reserve_and_thp() {
-        let page = page_size();
+        let page = get_page_size();
         let mut file = tempfile::tempfile().unwrap();
         file.write_all(&vec![0xcdu8; page as usize]).unwrap();
 
@@ -4386,17 +4525,20 @@ mod tests {
                 libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | extra_flags,
             )
             .unwrap();
-            let gm = GuestMemoryMmap::from_regions(vec![
-                GuestRegionMmap::new(region, GuestAddress(0)).unwrap(),
+            let gm = GuestMemory::from_regions(vec![
+                vm_memory::GuestRegionMmap::new(region, GuestAddress(0))
+                    .unwrap()
+                    .into(),
             ])
-            .unwrap();
+            .unwrap()
+            .memory();
 
             let mut table = MemoryRangeTable::default();
             table.push(MemoryRange {
                 gpa: 0,
                 length: page,
             });
-            do_mmap_cow_saved_regions(&gm, &file, &table, true).unwrap();
+            do_mmap_cow_saved_regions(&*gm, &file, &table, true).unwrap();
             assert_eq!(gm.read_obj::<u8>(GuestAddress(0)).unwrap(), 0xcd);
         }
     }

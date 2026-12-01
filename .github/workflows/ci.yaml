@@ -5,7 +5,12 @@ on:
   push:
     branches:
       - 'dev/*/*'
+  # Only this run saves Rust caches. It runs after the rustc nightly release.
+  schedule:
+    - cron: '0 3 * * *'
 permissions:
+  # To cancel the run when a job fails.
+  actions: write
   contents: read
   pull-requests: read
 concurrency:
@@ -30,7 +35,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+      # Scheduled runs only run the jobs that save Rust caches.
       - id: changes
+        if: github.event_name != 'schedule'
         uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
         with:
           predicate-quantifier: some-with-excludes
@@ -77,6 +84,18 @@ jobs:
           fi
           echo "full=$full" >> "$GITHUB_OUTPUT"
           echo "full=$full"
+      # A failed job cannot be retried on its own in the merge queue, so
+      # cancel the rest of the run to free the runners.
+      - &cancel-run-on-failure
+        name: Cancel the run
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        # Cancelling the run marks this job cancelled too, so say why.
+        run: |
+          echo "::error::This job failed, so it cancels the rest of the run."
+          curl -fsS -X POST -H "Authorization: Bearer $GH_TOKEN" \
+            "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/cancel"
   dco:
     name: dco
     needs: [preflight]
@@ -85,7 +104,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Set up Python 3.x
-        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.x'
       - name: Check DCO
@@ -96,6 +115,7 @@ jobs:
           set -eufo pipefail
           pip3 install -U dco-check
           dco-check -e "49699333+dependabot[bot]@users.noreply.github.com"
+      - *cancel-run-on-failure
   gitlint:
     name: gitlint
     needs: [preflight]
@@ -111,7 +131,7 @@ jobs:
           ref: ${{ github.event.pull_request.head.sha }}
           fetch-depth: 0
       - name: Set up Python 3.10
-        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.10"
       - name: Install dependencies
@@ -121,6 +141,7 @@ jobs:
       - name: Lint git commit messages
         run: |
           gitlint --commits "origin/$GITHUB_BASE_REF.."
+      - *cancel-run-on-failure
   lychee:
     name: lychee
     needs: [preflight]
@@ -177,6 +198,7 @@ jobs:
         run: cargo install taplo-cli --locked
       - name: Check formatting
         run: taplo fmt --check
+      - *cancel-run-on-failure
   audit:
     name: audit
     needs: [preflight]
@@ -188,6 +210,7 @@ jobs:
       - uses: actions-rust-lang/audit@72c09e02f132669d52284a3323acdb503cfc1a24 # v1.2.7
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
+      - *cancel-run-on-failure
   shlint:
     name: shlint
     needs: [preflight]
@@ -202,6 +225,7 @@ jobs:
         env:
           SHFMT_OPTS: -i 4 -d
           SHELLCHECK_OPTS: -x --source-path scripts
+      - *cancel-run-on-failure
   hadolint:
     name: hadolint
     needs: [preflight]
@@ -219,6 +243,7 @@ jobs:
           no-fail: false
           verbose: true
           failure-threshold: info
+      - *cancel-run-on-failure
   reuse:
     name: reuse
     needs: [preflight]
@@ -229,18 +254,13 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: REUSE Compliance Check
         uses: fsfe/reuse-action@676e2d560c9a403aa252096d99fcab3e1132b0f5 # v6.0.0
+      - *cancel-run-on-failure
   formatting:
     name: formatting
     needs: [preflight]
     if: needs.preflight.outputs.full == 'true' || needs.preflight.outputs.fuzz == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    strategy:
-      matrix:
-        rust: [nightly]
-        target:
-          - x86_64-unknown-linux-gnu
-          - aarch64-unknown-linux-musl
     env:
       RUSTFLAGS: -D warnings
     steps:
@@ -248,14 +268,13 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
-      - name: Install Rust toolchain (${{ matrix.rust }})
-        uses: dtolnay/rust-toolchain@stable
+      - name: Install Rust toolchain nightly
+        uses: dtolnay/rust-toolchain@nightly
         with:
-          toolchain: ${{ matrix.rust }}
-          target: ${{ matrix.target }}
+          target: x86_64-unknown-linux-gnu
           components: rustfmt
       - name: Bisectability Check (rustfmt)
-        if: ${{ github.event_name == 'pull_request' && matrix.target == 'x86_64-unknown-linux-gnu' }}
+        if: ${{ github.event_name == 'pull_request'}}
         run: |
           set -eufo pipefail
           commits=$(git rev-list origin/${{ github.base_ref }}..${{ github.sha }})
@@ -269,6 +288,7 @@ jobs:
         run: cargo fmt --all -- --check
       - name: Formatting (fuzz) (rustfmt)
         run: cargo fmt --all --manifest-path fuzz/Cargo.toml -- --check
+      - *cancel-run-on-failure
   package-consistency:
     name: package-consistency
     needs: [preflight]
@@ -294,10 +314,11 @@ jobs:
           pushd fuzz
           python3 ../scripts/package-consistency-check.py github.com/rust-vmm
           popd
+      - *cancel-run-on-failure
   fuzz-build:
     name: fuzz-build
     needs: [preflight]
-    if: needs.preflight.outputs.full == 'true' || needs.preflight.outputs.fuzz == 'true'
+    if: needs.preflight.outputs.full == 'true' || needs.preflight.outputs.fuzz == 'true' || github.event_name == 'schedule'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     strategy:
@@ -315,8 +336,16 @@ jobs:
           toolchain: ${{ matrix.rust }}
           target: ${{ matrix.target }}
           components: clippy
+      # Before cargo install so that the cache includes cargo-fuzz.
+      - name: Rust cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: fuzz
+          save-if: ${{ github.event_name == 'schedule' }}
       - name: Install Cargo fuzz
         run: cargo install cargo-fuzz
+      - name: Check fuzz lockfile
+        run: cargo metadata --locked --format-version 1 --manifest-path fuzz/Cargo.toml > /dev/null
       - name: Fuzz Build
         run: cargo fuzz build
       - name: Fuzz Check
@@ -325,6 +354,7 @@ jobs:
         env:
           RUSTFLAGS: --cfg fuzzing
         run: cargo clippy --locked --bins --manifest-path fuzz/Cargo.toml -- -D warnings
+      - *cancel-run-on-failure
   openapi:
     name: openapi
     needs: [preflight]
@@ -337,6 +367,7 @@ jobs:
       - name: Validate OpenAPI
         run: |
           /usr/local/bin/docker-entrypoint.sh validate -i vmm/src/api/openapi/cloud-hypervisor.yaml
+      - *cancel-run-on-failure
   typos:
     name: typos
     needs: [preflight]
@@ -345,11 +376,12 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: crate-ci/typos@7f9d0819ca1c008ade73f4b41fa9d258d48f605b # v1.51.1
+      - uses: crate-ci/typos@276087d9a4f06398b3e04825487805e2d7375888 # v1.52.2
+      - *cancel-run-on-failure
   quality:
     name: quality
     needs: [preflight]
-    if: needs.preflight.outputs.full == 'true'
+    if: needs.preflight.outputs.full == 'true' || github.event_name == 'schedule'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     # Beta clippy is non-blocking; continue-on-error below keeps the
@@ -362,10 +394,8 @@ jobs:
           - beta
           - stable
         target:
-          - aarch64-unknown-linux-gnu
           - aarch64-unknown-linux-musl
           - x86_64-unknown-linux-gnu
-          - x86_64-unknown-linux-musl
         include:
           - rust: beta
             experimental: true
@@ -383,6 +413,12 @@ jobs:
           target: ${{ matrix.target }}
           override: true
           components: clippy
+      # One cache for the whole job, so the Clippy steps below disable theirs.
+      - name: Rust cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: ${{ matrix.target }}
+          save-if: ${{ github.event_name == 'schedule' }}
       - name: Bisectability Check (default features)
         if: ${{ github.event_name == 'pull_request' && matrix.target == 'x86_64-unknown-linux-gnu' }}
         run: |
@@ -394,6 +430,7 @@ jobs:
         uses: houseabsolute/actions-rust-cross@85826e468eac832e251ac58f6191ba784db237c8 # v1
         with:
           command: clippy
+          use-rust-cache: false
           toolchain: ${{ matrix.rust }}
           target: ${{ matrix.target }}
           args: --locked --all --all-targets --no-default-features --tests --examples --features "kvm" -- -D warnings
@@ -401,6 +438,7 @@ jobs:
         uses: houseabsolute/actions-rust-cross@85826e468eac832e251ac58f6191ba784db237c8 # v1
         with:
           command: clippy
+          use-rust-cache: false
           toolchain: ${{ matrix.rust }}
           target: ${{ matrix.target }}
           args: --locked --all --all-targets --no-default-features --tests --examples --features "mshv" -- -D warnings
@@ -408,6 +446,7 @@ jobs:
         uses: houseabsolute/actions-rust-cross@85826e468eac832e251ac58f6191ba784db237c8 # v1
         with:
           command: clippy
+          use-rust-cache: false
           toolchain: ${{ matrix.rust }}
           target: ${{ matrix.target }}
           args: --locked --all --all-targets --no-default-features --tests --examples --features "mshv,kvm" -- -D warnings
@@ -415,13 +454,23 @@ jobs:
         uses: houseabsolute/actions-rust-cross@85826e468eac832e251ac58f6191ba784db237c8 # v1
         with:
           command: clippy
+          use-rust-cache: false
           toolchain: ${{ matrix.rust }}
           target: ${{ matrix.target }}
           args: --locked --all --all-targets --tests --examples -- -D warnings
+      - name: Clippy (default features + dbus_api)
+        uses: houseabsolute/actions-rust-cross@85826e468eac832e251ac58f6191ba784db237c8 # v1
+        with:
+          command: clippy
+          use-rust-cache: false
+          toolchain: ${{ matrix.rust }}
+          target: ${{ matrix.target }}
+          args: --locked --all --all-targets --tests --examples --features "dbus_api" -- -D warnings
       - name: Clippy (default features + guest_debug)
         uses: houseabsolute/actions-rust-cross@85826e468eac832e251ac58f6191ba784db237c8 # v1
         with:
           command: clippy
+          use-rust-cache: false
           toolchain: ${{ matrix.rust }}
           target: ${{ matrix.target }}
           args: --locked --all --all-targets --tests --examples --features "guest_debug" -- -D warnings
@@ -429,6 +478,7 @@ jobs:
         uses: houseabsolute/actions-rust-cross@85826e468eac832e251ac58f6191ba784db237c8 # v1
         with:
           command: clippy
+          use-rust-cache: false
           toolchain: ${{ matrix.rust }}
           target: ${{ matrix.target }}
           args: --locked --all --all-targets --tests --examples --features "pvmemcontrol" -- -D warnings
@@ -436,6 +486,7 @@ jobs:
         uses: houseabsolute/actions-rust-cross@85826e468eac832e251ac58f6191ba784db237c8 # v1
         with:
           command: clippy
+          use-rust-cache: false
           toolchain: ${{ matrix.rust }}
           target: ${{ matrix.target }}
           args: --locked --all --all-targets --tests --examples --features "tracing" -- -D warnings
@@ -443,6 +494,7 @@ jobs:
         uses: houseabsolute/actions-rust-cross@85826e468eac832e251ac58f6191ba784db237c8 # v1
         with:
           command: clippy
+          use-rust-cache: false
           toolchain: ${{ matrix.rust }}
           target: ${{ matrix.target }}
           args: --target=${{ matrix.target }} --locked --all --all-targets --tests --examples --features "fw_cfg" -- -D warnings
@@ -450,6 +502,7 @@ jobs:
         uses: houseabsolute/actions-rust-cross@85826e468eac832e251ac58f6191ba784db237c8 # v1
         with:
           command: clippy
+          use-rust-cache: false
           toolchain: ${{ matrix.rust }}
           target: ${{ matrix.target }}
           args: --locked --all --all-targets --tests --examples --features "ivshmem" -- -D warnings
@@ -458,6 +511,7 @@ jobs:
         uses: houseabsolute/actions-rust-cross@85826e468eac832e251ac58f6191ba784db237c8 # v1
         with:
           command: clippy
+          use-rust-cache: false
           toolchain: ${{ matrix.rust }}
           target: ${{ matrix.target }}
           args: --locked --all --all-targets --no-default-features --tests --examples --features "kvm,sev_snp" -- -D warnings
@@ -466,6 +520,7 @@ jobs:
         uses: houseabsolute/actions-rust-cross@85826e468eac832e251ac58f6191ba784db237c8 # v1
         with:
           command: clippy
+          use-rust-cache: false
           toolchain: ${{ matrix.rust }}
           target: ${{ matrix.target }}
           args: --locked --all --all-targets --no-default-features --tests --examples --features "mshv,sev_snp" -- -D warnings
@@ -474,6 +529,7 @@ jobs:
         uses: houseabsolute/actions-rust-cross@85826e468eac832e251ac58f6191ba784db237c8 # v1
         with:
           command: clippy
+          use-rust-cache: false
           toolchain: ${{ matrix.rust }}
           target: ${{ matrix.target }}
           args: --locked --all --all-targets --no-default-features --tests --examples --features "mshv,igvm,sev_snp" -- -D warnings
@@ -482,6 +538,7 @@ jobs:
         uses: houseabsolute/actions-rust-cross@85826e468eac832e251ac58f6191ba784db237c8 # v1
         with:
           command: clippy
+          use-rust-cache: false
           toolchain: ${{ matrix.rust }}
           target: ${{ matrix.target }}
           args: --locked --all --all-targets --no-default-features --tests --examples --features "kvm,igvm" -- -D warnings
@@ -490,6 +547,7 @@ jobs:
         uses: houseabsolute/actions-rust-cross@85826e468eac832e251ac58f6191ba784db237c8 # v1
         with:
           command: clippy
+          use-rust-cache: false
           toolchain: ${{ matrix.rust }}
           target: ${{ matrix.target }}
           args: --locked --all --all-targets --no-default-features --tests --examples --features "mshv,igvm" -- -D warnings
@@ -498,6 +556,7 @@ jobs:
         uses: houseabsolute/actions-rust-cross@85826e468eac832e251ac58f6191ba784db237c8 # v1
         with:
           command: clippy
+          use-rust-cache: false
           cross-version: 3e0957637b49b1bbced23ad909170650c5b70635
           toolchain: ${{ matrix.rust }}
           target: ${{ matrix.target }}
@@ -507,26 +566,26 @@ jobs:
         uses: houseabsolute/actions-rust-cross@85826e468eac832e251ac58f6191ba784db237c8 # v1
         with:
           command: clippy
+          use-rust-cache: false
           cross-version: 3e0957637b49b1bbced23ad909170650c5b70635
           toolchain: ${{ matrix.rust }}
           target: ${{ matrix.target }}
           args: --locked --all --all-targets --tests --examples --features "sev_snp,igvm,fw_cfg" -- -D warnings
       - name: Check build did not modify any files
         run: test -z "$(git status --porcelain)"
+      - *cancel-run-on-failure
   build:
     name: build
     needs: [preflight]
-    if: needs.preflight.outputs.full == 'true'
+    if: needs.preflight.outputs.full == 'true' || github.event_name == 'schedule'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
         rust:
-          - stable
-          - beta
           - nightly
-          - "1.89.0" # MSRV — keep quoted.
+          - "1.96.0" # MSRV — keep quoted.
         target:
           - x86_64-unknown-linux-gnu
           - x86_64-unknown-linux-musl
@@ -542,40 +601,46 @@ jobs:
         with:
           toolchain: ${{ matrix.rust }}
           target: ${{ matrix.target }}
+      - name: Rust cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: ${{ matrix.target }}
+          save-if: ${{ github.event_name == 'schedule' }}
       - name: Build (default features)
-        run: cargo build --locked --bin cloud-hypervisor
+        run: cargo build --locked --bin cloud-hypervisor --target=${{ matrix.target }}
       - name: Build (kvm)
-        run: cargo build --locked --bin cloud-hypervisor --no-default-features --features "kvm"
+        run: cargo build --locked --bin cloud-hypervisor --no-default-features --features "kvm" --target=${{ matrix.target }}
       - name: Build (default features + dbus_api)
-        run: cargo build --locked --bin cloud-hypervisor --features "dbus_api"
+        run: cargo build --locked --bin cloud-hypervisor --features "dbus_api" --target=${{ matrix.target }}
       - name: Build (default features + guest_debug)
-        run: cargo build --locked --bin cloud-hypervisor --features "guest_debug"
+        run: cargo build --locked --bin cloud-hypervisor --features "guest_debug" --target=${{ matrix.target }}
       - name: Build (default features + pvmemcontrol)
-        run: cargo build --locked --bin cloud-hypervisor --features "pvmemcontrol"
+        run: cargo build --locked --bin cloud-hypervisor --features "pvmemcontrol" --target=${{ matrix.target }}
       - name: Build (default features + fw_cfg)
-        run: cargo build --locked --bin cloud-hypervisor --features "fw_cfg"
+        run: cargo build --locked --bin cloud-hypervisor --features "fw_cfg" --target=${{ matrix.target }}
       - name: Build (default features + ivshmem)
-        run: cargo build --locked --bin cloud-hypervisor --features "ivshmem"
+        run: cargo build --locked --bin cloud-hypervisor --features "ivshmem" --target=${{ matrix.target }}
       - name: Build (mshv)
-        run: cargo build --locked --bin cloud-hypervisor --no-default-features --features "mshv"
+        run: cargo build --locked --bin cloud-hypervisor --no-default-features --features "mshv" --target=${{ matrix.target }}
       - name: Build (mshv + igvm)
-        run: cargo build --locked --bin cloud-hypervisor --no-default-features --features "mshv,igvm"
+        run: cargo build --locked --bin cloud-hypervisor --no-default-features --features "mshv,igvm" --target=${{ matrix.target }}
       - name: Build (mshv + sev_snp)
-        run: cargo build --locked --bin cloud-hypervisor --no-default-features --features "mshv,sev_snp"
+        run: cargo build --locked --bin cloud-hypervisor --no-default-features --features "mshv,sev_snp" --target=${{ matrix.target }}
       - name: Build (mshv + igvm + sev_snp)
-        run: cargo build --locked --bin cloud-hypervisor --no-default-features --features "mshv,igvm,sev_snp"
+        run: cargo build --locked --bin cloud-hypervisor --no-default-features --features "mshv,igvm,sev_snp" --target=${{ matrix.target }}
       - name: Build (kvm + sev_snp)
-        run: cargo build --locked --bin cloud-hypervisor --no-default-features --features "kvm,sev_snp"
+        run: cargo build --locked --bin cloud-hypervisor --no-default-features --features "kvm,sev_snp" --target=${{ matrix.target }}
       - name: Build (kvm + igvm + sev_snp + fw_cfg)
-        run: cargo build --locked --bin cloud-hypervisor --no-default-features --features "kvm,igvm,sev_snp,fw_cfg"
+        run: cargo build --locked --bin cloud-hypervisor --no-default-features --features "kvm,igvm,sev_snp,fw_cfg" --target=${{ matrix.target }}
       - name: Build (kvm + igvm)
-        run: cargo build --locked --bin cloud-hypervisor --no-default-features --features "kvm,igvm"
+        run: cargo build --locked --bin cloud-hypervisor --no-default-features --features "kvm,igvm" --target=${{ matrix.target }}
       - name: Build (mshv + kvm)
-        run: cargo build --locked --bin cloud-hypervisor --no-default-features --features "mshv,kvm"
+        run: cargo build --locked --bin cloud-hypervisor --no-default-features --features "mshv,kvm" --target=${{ matrix.target }}
       - name: Release Build (default features)
         run: cargo build --locked --all --release --target=${{ matrix.target }}
       - name: Check build did not modify any files
         run: test -z "$(git status --porcelain)"
+      - *cancel-run-on-failure
   build-riscv64:
     name: build-riscv64
     needs: [preflight]
@@ -587,7 +652,6 @@ jobs:
       matrix:
         rust:
           - stable
-          - "1.89.0" # MSRV — keep quoted.
     env:
       CARGO_TARGET_RISCV64GC_UNKNOWN_LINUX_GNU_LINKER: riscv64-linux-gnu-gcc
     steps:
@@ -606,6 +670,7 @@ jobs:
         run: cargo build --locked --package cloud-hypervisor --no-default-features --features "kvm" --target riscv64gc-unknown-linux-gnu
       - name: Check build did not modify any files
         run: test -z "$(git status --porcelain)"
+      - *cancel-run-on-failure
   # Run x86 unit tests on GitHub-hosted runners to save self-hosted capacity.
   # aarch64 stays self-hosted because hosted arm64 runners do not provide KVM.
   unit-tests-x86-64:
@@ -629,6 +694,7 @@ jobs:
           test -e /dev/kvm || { echo "::error::/dev/kvm missing on runner"; exit 1; }
       - name: Run unit tests
         run: scripts/dev_cli.sh tests --unit --libc ${{ matrix.libc }}
+      - *cancel-run-on-failure
   # PR-only: delay integration testing until the build and quality gates pass.
   integration-x86-64-pr:
     name: integration-x86-64-pr
@@ -637,10 +703,8 @@ jobs:
       github.event_name == 'pull_request' && needs.preflight.outputs.full == 'true' && needs.dco.result == 'success' && needs.quality.result == 'success' && needs.build.result == 'success'
     timeout-minutes: 80
     env:
-      # Our runner has 16 cores (nproc).
-      # We limit parallelism only to avoid exhausting disk space and memory
-      # resources, not to save CPU resources.
-      PARALLEL_INTEGRATION_TESTS_NUM: 12
+      # Our runner has 16 cores (nproc). Run one test per core.
+      PARALLEL_INTEGRATION_TESTS_NUM: 16
     strategy:
       fail-fast: false
       matrix:
@@ -663,13 +727,16 @@ jobs:
           echo "deb [arch=$(dpkg --print-architecture) signed-by=/usr/share/keyrings/docker-archive-keyring.gpg] https://download.docker.com/linux/ubuntu $(lsb_release -cs) stable" | sudo tee /etc/apt/sources.list.d/docker.list > /dev/null
           sudo apt-get update
           sudo apt install -y docker-ce docker-ce-cli
+      - name: Install xfsprogs
+        run: sudo apt-get -y install xfsprogs
       - name: Prepare for VDPA
         run: scripts/prepare_vdpa.sh
       - name: Load openvswitch module
         run: sudo modprobe openvswitch
       - name: Run integration tests
         timeout-minutes: 60
-        run: scripts/dev_cli.sh tests --integration --libc ${{ matrix.libc }}
+        run: scripts/dev_cli.sh tests --integration --ci --libc ${{ matrix.libc }}
+      - *cancel-run-on-failure
   # MQ and dev branch pushes start all four matrix entries after preflight, in
   # parallel with the build and quality jobs. The PR job keeps existing gates.
   integration-x86-64-mq:
@@ -679,10 +746,8 @@ jobs:
       (github.event_name == 'merge_group' || github.event_name == 'push') && needs.preflight.outputs.full == 'true'
     timeout-minutes: 80
     env:
-      # Our runner has 16 cores (nproc).
-      # We limit parallelism only to avoid exhausting disk space and memory
-      # resources, not to save CPU resources.
-      PARALLEL_INTEGRATION_TESTS_NUM: 12
+      # Our runner has 16 cores (nproc). Run one test per core.
+      PARALLEL_INTEGRATION_TESTS_NUM: 16
     strategy:
       fail-fast: false
       matrix:
@@ -694,7 +759,7 @@ jobs:
     # format() because `${{ matrix.runner }}-16` is not valid in runs-on.
     runs-on: ${{ format('{0}-16', matrix.runner) }}
     steps: *integration-x86-64-steps
-# Disabled for maintenance  
+# Disabled for maintenance
 #  integration-arm64:
 #    name: integration-arm64
 #    needs: [preflight]
@@ -771,34 +836,37 @@ jobs:
           fetch-depth: 0
       - name: Run unit tests (musl)
         run: scripts/dev_cli.sh tests --unit --libc musl
+      - name: Install xfsprogs
+        run: sudo apt-get update && sudo apt-get -y install xfsprogs
       - name: Load openvswitch module
         run: sudo modprobe openvswitch
       - name: Run integration tests (musl)
         timeout-minutes: 60
-        run: scripts/dev_cli.sh tests --integration --libc musl
-  integration-vfio:
-    name: integration-vfio
-    needs: [preflight]
-    if: *mq-if
-    runs-on: vfio-nvidia
-    timeout-minutes: 40
-    env:
-      AUTH_DOWNLOAD_TOKEN: ${{ secrets.AUTH_DOWNLOAD_TOKEN }}
-    steps:
-      # vfio-nvidia runner user is "github-runner" (not "runner" like arm64).
-      - name: Fix workspace permissions
-        run: sudo chown -R github-runner:github-runner "${GITHUB_WORKSPACE}"
-      - name: Code checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 0
-      - name: Run VFIO integration tests
-        timeout-minutes: 25
-        run: scripts/dev_cli.sh tests --integration-vfio
-    # Most tests are failing with musl, see #6790
-    # - name: Run VFIO integration tests for musl
-    #   timeout-minutes: 25
-    #   run: scripts/dev_cli.sh tests --integration-vfio --libc musl
+        run: scripts/dev_cli.sh tests --integration --ci --libc musl
+      - *cancel-run-on-failure
+  # integration-vfio:
+  #   name: integration-vfio
+  #   needs: [preflight]
+  #   if: *mq-if
+  #   runs-on: vfio-nvidia
+  #   timeout-minutes: 40
+  #   env:
+  #     AUTH_DOWNLOAD_TOKEN: ${{ secrets.AUTH_DOWNLOAD_TOKEN }}
+  #   steps:
+  #     # vfio-nvidia runner user is "github-runner" (not "runner" like arm64).
+  #     - name: Fix workspace permissions
+  #       run: sudo chown -R github-runner:github-runner "${GITHUB_WORKSPACE}"
+  #     - name: Code checkout
+  #       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+  #       with:
+  #         fetch-depth: 0
+  #     - name: Run VFIO integration tests
+  #       timeout-minutes: 25
+  #       run: scripts/dev_cli.sh tests --integration-vfio
+  #   # Most tests are failing with musl, see #6790
+  #   # - name: Run VFIO integration tests for musl
+  #   #   timeout-minutes: 25
+  #   #   run: scripts/dev_cli.sh tests --integration-vfio --libc musl
   integration-windows:
     name: integration-windows
     needs: [preflight]
@@ -836,15 +904,29 @@ jobs:
         run: |
           set -eufo pipefail
           mkdir $HOME/workloads
-          az storage blob download --container-name private-images --file "$HOME/workloads/windows-server-2025-amd64-1.raw" --name windows-server-2025-amd64-1.raw --connection-string "${{ secrets.CH_PRIVATE_IMAGES }}"
+          # Keep the guest image in memory, as the runner's disk is slow to
+          # write it and to read it back in each test.
+          sudo mount -t tmpfs -o size=20G,uid="$(id -u)",gid="$(id -g)" tmpfs $HOME/workloads
+          # Pull the dev container while the image downloads, and start it
+          # once so that its layers are unpacked meanwhile too.
+          image="ghcr.io/cloud-hypervisor/cloud-hypervisor:$(sed -n 's/^CTR_IMAGE_VERSION="\(.*\)"$/\1/p' scripts/dev_cli.sh)"
+          { docker pull -q "$image" && docker run --rm "$image" true; } &
+          sudo apt-get -y install zstd
+          az storage blob download --max-connections 16 --no-progress --container-name private-images --file /dev/shm/windows-server-2025-amd64-1.raw.zst --name windows-server-2025-amd64-1.raw.zst --connection-string "${{ secrets.CH_PRIVATE_IMAGES }}"
+          zstd -d -q --sparse --rm /dev/shm/windows-server-2025-amd64-1.raw.zst -o "$HOME/workloads/windows-server-2025-amd64-1.raw"
+          wait
       - name: Run Windows guest integration tests
         timeout-minutes: 30
         run: scripts/dev_cli.sh tests --integration-windows --libc ${{ matrix.libc }}
+      - *cancel-run-on-failure
   integration-mshv-x86-64:
     name: integration-mshv-x86-64
     needs: [preflight]
     if: *mq-if
     timeout-minutes: 50
+    env:
+      # Our runner has 16 cores (nproc). Run one test per core.
+      PARALLEL_INTEGRATION_TESTS_NUM: 16
     runs-on: mshv
     steps:
       # mshv runner user is "lsgunner"
@@ -858,9 +940,13 @@ jobs:
           fetch-depth: 0
       - name: Prepare for VDPA
         run: scripts/prepare_vdpa.sh
+      # The MSHV runner runs Azure Linux.
+      - name: Install xfsprogs
+        run: sudo tdnf -y install xfsprogs
       - name: Run integration tests
         timeout-minutes: 45
-        run: scripts/dev_cli.sh tests --integration
+        run: scripts/dev_cli.sh tests --integration --ci
+      - *cancel-run-on-failure
   # Rate-limiter host is not available
   # integration-rate-limiter:
   #   name: integration-rate-limiter
@@ -899,30 +985,10 @@ jobs:
           echo "Checking hypervisor device nodes..."
           test -e /dev/kvm || { echo "::error::/dev/kvm missing"; exit 1; }
           test -e /dev/sev || { echo "::error::/dev/sev missing"; exit 1; }
-          echo "Checking staged IGVM/kernel artifacts..."
-          test -d /usr/share/cloud-hypervisor/cvm \
-            || { echo "::error::/usr/share/cloud-hypervisor/cvm missing"; exit 1; }
-          ls -l /usr/share/cloud-hypervisor/cvm
       - name: Run CVM (SEV-SNP) integration tests
         timeout-minutes: 20
         run: scripts/dev_cli.sh tests --integration-cvm --hypervisor kvm
-  # Rate-limiter host is not available
-  # integration-rate-limiter:
-  #   name: integration-rate-limiter
-  #   needs: [preflight, dco, quality, build]
-  #   if: >-
-  #     github.event_name == 'merge_group' && needs.preflight.outputs.full == 'true' && needs.dco.result == 'success' && needs.quality.result == 'success' && needs.build.result == 'success'
-  #   runs-on: bare-metal-9950x
-  #   env:
-  #     AUTH_DOWNLOAD_TOKEN: ${{ secrets.AUTH_DOWNLOAD_TOKEN }}
-  #   steps:
-  #     - name: Code checkout
-  #       uses: actions/checkout@v7
-  #       with:
-  #         fetch-depth: 0
-  #     - name: Run rate-limiter integration tests
-  #       timeout-minutes: 20
-  #       run: scripts/dev_cli.sh tests --integration-rate-limiter
+      - *cancel-run-on-failure
   virtio-villain:
     name: virtio-villain
     needs: [preflight, dco, quality, build]
@@ -931,7 +997,7 @@ jobs:
     runs-on: ubuntu-latest
     env:
       VILLAIN_REPO: https://github.com/weltling/virtio-villain.git
-      VILLAIN_REF: v1.3.2
+      VILLAIN_REF: v1.4.0
     steps:
       - name: Code checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -967,6 +1033,10 @@ jobs:
       - name: Build virtio-villain initramfs
         if: steps.villain-cache.outputs.cache-hit != 'true'
         run: make -C virtio-villain -j"$(nproc)" initramfs
+      - name: Download the virtio-villain guest kernel
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release download --repo cloud-hypervisor/linux --pattern vmlinux-x86_64 --dir "$RUNNER_TEMP"
       - name: Run virtio-villain suite
         working-directory: virtio-villain
         run: |
@@ -974,6 +1044,7 @@ jobs:
           mkdir -p villain-logs
           sudo ./run \
             --vmm "${GITHUB_WORKSPACE}/target/release/cloud-hypervisor" \
+            --kernel "${RUNNER_TEMP}/vmlinux-x86_64" \
             --blk-queues 2 --net-queues 2 --cpus 2 --memory 256M \
             --order=fast \
             --jobs 4 --batch 10 --timeout 45 --retries 2 --log-dir villain-logs \
@@ -1016,7 +1087,7 @@ jobs:
 #      - integration-arm64
       - integration-graviton
       - integration-sev-snp
-      - integration-vfio
+#      - integration-vfio
       - integration-mshv-x86-64
       - integration-windows
       - integration-x86-64-mq

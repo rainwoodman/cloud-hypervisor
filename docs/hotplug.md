@@ -4,8 +4,8 @@ Currently Cloud Hypervisor supports hot plugging of CPUs devices (x86 only), PCI
 
 ## Kernel support
 
-For hotplug on Cloud Hypervisor ACPI GED support is needed. This can either be achieved by turning on `CONFIG_ACPI_REDUCED_HARDWARE_ONLY`
-or by using this kernel patch (available in 5.5-rc1 and later): https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/patch/drivers/acpi/Makefile?id=ac36d37e943635fc072e9d4f47e40a48fbcdb3f0
+For hotplug on Cloud Hypervisor ACPI GED support is needed in the guest kernel.
+Linux includes it with `CONFIG_ACPI` since version 5.5.
 
 ## CPU Hot Plug
 
@@ -26,7 +26,6 @@ $ ./cloud-hypervisor/target/release/cloud-hypervisor \
 	--cpus boot=4,max=8 \
 	--memory size=1024M \
 	--net "tap=,mac=,ip=,mask=" \
-	--rng \
 	--api-socket=/tmp/ch-socket
 $ popd
 ```
@@ -63,6 +62,9 @@ As per adding CPUs to the guest, after a reboot the VM will be running with the 
 
 ## Memory Hot Plug
 
+Memory hotplug uses [virtio-mem](#virtio-mem-method) by default.
+ACPI memory hotplug is deprecated and will be removed in a future release.
+
 ### ACPI method
 
 Extra memory can be added from a running `cloud-hypervisor` instance. This is controlled by two mechanisms:
@@ -72,7 +74,7 @@ Extra memory can be added from a running `cloud-hypervisor` instance. This is co
 
 To use memory hotplug start the VM specifying some size RAM in the `hotplug_size` parameter to the memory configuration. Not all the memory specified in this parameter will be available to hotplug as there are spacing and alignment requirements so it is recommended to make it larger than the hotplug RAM needed.
 
-Because the ACPI method is the default, there is no need to add the extra option `hotplug_method=acpi`.
+To select ACPI, set `hotplug_method=acpi`.
 
 ```shell
 $ pushd $CLOUDH
@@ -82,9 +84,8 @@ $ ./cloud-hypervisor/target/release/cloud-hypervisor \
 	--cmdline "console=ttyS0 console=hvc0 root=/dev/vda1 rw" \
 	--disk path=focal-server-cloudimg-amd64.raw,image_type=raw \
 	--cpus boot=4,max=8 \
-	--memory size=1024M,hotplug_size=8192M \
+	--memory size=1024M,hotplug_size=8192M,hotplug_method=acpi \
 	--net "tap=,mac=,ip=,mask=" \
-	--rng \
 	--api-socket=/tmp/ch-socket
 $ popd
 ```
@@ -123,7 +124,7 @@ Extra memory can be added and removed from a running Cloud Hypervisor instance. 
 1. Allocating some of the guest physical address space for hotplug memory.
 2. Making a HTTP API request to the VMM to ask for a new amount of RAM to be assigned to the VM.
 
-To use memory hotplug start the VM specifying some size RAM in the `hotplug_size` parameter along with `hotplug_method=virtio-mem` to the memory configuration.
+Set `hotplug_size` to the amount of RAM that can be added to the running VM.
 
 ```shell
 $ pushd $CLOUDH
@@ -132,7 +133,7 @@ $ ./cloud-hypervisor/target/release/cloud-hypervisor \
 	--kernel custom-vmlinux.bin \
 	--cmdline "console=ttyS0 console=hvc0 root=/dev/vda1 rw" \
 	--disk path=focal-server-cloudimg-amd64.raw,image_type=raw \
-	--memory size=1024M,hotplug_size=8192M,hotplug_method=virtio-mem \
+	--memory size=1024M,hotplug_size=8192M \
 	--net "tap=,mac=,ip=,mask=" \
 	--api-socket=/tmp/ch-socket
 $ popd
@@ -154,6 +155,17 @@ Swap:          32Mi          0B        32Mi
 ```
 
 The same API can also be used to reduce the desired RAM for a VM. It is important to note that reducing RAM size might only partially work, as the guest might be using some of it.
+
+If the guest memory is made of memory zones (`--memory size=0` with
+`--memory-zone`), the `resize` API is rejected. Instead, each zone with a
+`hotplug_size` is resized on its own with the `resize-zone` API. It takes the
+new total size of the zone, which must be between the zone's `size` and its
+`size` plus `hotplug_size`. See
+[the memory documentation](memory.md#advanced-parameters).
+
+```shell
+./ch-remote --api-socket=/tmp/ch-socket resize-zone --id mem0 --size 3G
+```
 
 ## PCI Device Hot Plug
 

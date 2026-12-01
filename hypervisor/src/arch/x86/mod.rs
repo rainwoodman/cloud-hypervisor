@@ -11,9 +11,8 @@
 // Copyright © 2020, Microsoft Corporation
 //
 
-use core::fmt;
-use std::mem;
 use std::os::raw;
+use std::{fmt, mem};
 
 use thiserror::Error;
 
@@ -152,7 +151,7 @@ pub fn segment_type_code(t: u8) -> bool {
 }
 
 pub fn segment_type_ro(t: u8) -> bool {
-    t & !RWRX_SEGMENT_TYPE == 0
+    t & RWRX_SEGMENT_TYPE == 0
 }
 
 pub fn segment_type_expand_down(t: u8) -> bool {
@@ -262,7 +261,7 @@ impl Default for LapicState {
 
 impl LapicState {
     pub fn get_klapic_reg(&self, reg_offset: usize) -> u32 {
-        let bytes: [raw::c_char; 4] = self.regs[reg_offset..reg_offset + 4].try_into().unwrap();
+        let bytes: [raw::c_char; 4] = *self.regs[reg_offset..reg_offset + 4].as_array().unwrap();
         u32::from_le_bytes(bytes.map(|byte| byte as u8))
     }
 
